@@ -20,6 +20,82 @@ use ydb_grpc::ydb_proto::topic::stream_read_message::init_request::TopicReadSett
 use ydb_grpc::ydb_proto::topic::v1::topic_service_client::TopicServiceClient;
 
 #[tokio::test]
+#[ignore] // need YDB access
+async fn read_partition_zero_from_two_topics() -> YdbResult<()> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let client = timeout(TIMEOUT, create_client()).await??;
+    let mut topics = client.topic_client();
+    let database_prefix = format!("{}/", client.database());
+    let id = uuid::Uuid::new_v4().simple();
+    let names = ["orders", "payments"].map(|name| format!("multitopic_{id}_{name}"));
+    let paths = names
+        .each_ref()
+        .map(|name| format!("{database_prefix}{name}"));
+    let payloads = ["order-1", "payment-1"];
+    let mut attempted = Vec::new();
+    let result = timeout(TIMEOUT, async {
+        for (path, payload) in paths.iter().zip(payloads) {
+            let options = CreateTopicOptionsBuilder::default()
+                .min_active_partitions(1)
+                .partition_count_limit(1)
+                .consumers(vec![
+                    ConsumerBuilder::default().name("reader".into()).build()?,
+                ])
+                .build()?;
+            attempted.push(path.clone());
+            topics.create_topic(path.clone(), options).await?;
+            let writer = topics.create_writer(path).await?;
+            writer
+                .write_with_ack(TopicWriterMessage::new(payload.as_bytes()))
+                .await?;
+            writer.stop().await?;
+        }
+
+        let selection: crate::TopicSelectors = paths.iter().collect();
+        let mut reader = topics.create_reader("reader", selection).await?;
+        let mut received = Vec::new();
+        while received.len() < paths.len() {
+            for mut message in reader.read_batch().await?.messages {
+                let topic = message.get_topic();
+                let name = topic
+                    .strip_prefix(&database_prefix)
+                    .unwrap_or(topic)
+                    .to_owned();
+                received.push((
+                    name,
+                    message.get_partition_id(),
+                    message.read_and_take().await?,
+                ));
+            }
+        }
+        Ok::<_, YdbError>(received)
+    })
+    .await;
+
+    // Try every drop even if setup, reading or another drop failed.
+    let mut cleanup_errors = Vec::new();
+    for path in attempted {
+        let drop_result = timeout(TIMEOUT, topics.drop_topic(path.clone())).await;
+        if !matches!(drop_result, Ok(Ok(()))) {
+            cleanup_errors.push((path, drop_result));
+        }
+    }
+    assert!(
+        cleanup_errors.is_empty(),
+        "drop failures: {cleanup_errors:?}, read result: {result:?}"
+    );
+    let mut received = result??;
+    received.sort();
+    let expected: Vec<_> = names
+        .into_iter()
+        .zip(payloads)
+        .map(|(name, payload)| (name, 0, Some(payload.as_bytes().to_vec())))
+        .collect();
+    assert_eq!(received, expected);
+    Ok(())
+}
+
+#[tokio::test]
 #[traced_test]
 #[ignore] // need YDB access
 async fn create_delete_topic_test() -> YdbResult<()> {

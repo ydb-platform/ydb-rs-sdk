@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 
-use crate::client_topic::topicreader::ids::{PartitionId, PartitionSessionId};
+use crate::client_topic::topicreader::ids::PartitionSessionId;
 use crate::client_topic::topicreader::messages::{TopicReaderBatch, TopicReaderMessage};
 use crate::client_topic::topicreader::partition_state::PartitionSession;
 use crate::grpc_wrapper::raw_topic_service::stream_read::messages::{
@@ -94,11 +94,8 @@ impl PartitionEntry {
 /// drained; only an explicit `stop` removes it.
 #[derive(Default)]
 pub(super) struct MessageBuffer {
-    /// All partition sessions owned by this reader, ended or not, until `stop`.
+    /// Sessions stay here until `stop`. Even the same topic partition can have overlapping sessions.
     entries: HashMap<PartitionSessionId, PartitionEntry>,
-
-    /// Partition id -> owning session id, kept in sync with `entries`.
-    partition_to_session: HashMap<PartitionId, PartitionSessionId>,
 
     /// Ended (input-closed) sessions in end order. Drained front-first before
     /// any round-robin session, which keeps each parent ahead of its children.
@@ -112,13 +109,6 @@ pub(super) struct MessageBuffer {
 impl MessageBuffer {
     pub(super) fn start(&mut self, session: PartitionSession) -> YdbResult<()> {
         let psid = session.partition_session_id;
-        let pid = session.partition_id;
-
-        if let Some(existing) = self.partition_to_session.get(&pid) {
-            return Err(YdbError::custom(format!(
-                "topic reader start partition session: duplicate partition (partition {pid}, new session {psid}, existing session {existing})"
-            )));
-        }
 
         if self.entries.contains_key(&psid) {
             return Err(YdbError::custom(format!(
@@ -128,17 +118,20 @@ impl MessageBuffer {
 
         self.round_robin.push(psid);
 
-        self.partition_to_session.insert(pid, psid);
         self.entries.insert(psid, PartitionEntry::new(session));
 
         Ok(())
     }
 
-    pub(super) fn stop(&mut self, partition_session_id: PartitionSessionId) -> YdbResult<()> {
-        self.remove_partition(partition_session_id, "stop")?;
+    /// Removes the session and reports whether it was still present.
+    pub(super) fn stop(&mut self, partition_session_id: PartitionSessionId) -> bool {
+        if self.entries.remove(&partition_session_id).is_none() {
+            return false;
+        }
+        self.round_robin.remove(partition_session_id);
         self.priority_parent_sessions
             .retain(|&psid| psid != partition_session_id);
-        Ok(())
+        true
     }
 
     pub(super) fn is_active_session(&self, partition_session_id: PartitionSessionId) -> bool {
@@ -168,18 +161,6 @@ impl MessageBuffer {
         }
 
         Ok(())
-    }
-
-    fn entry(
-        &self,
-        partition_session_id: PartitionSessionId,
-        callsite: &str,
-    ) -> YdbResult<&PartitionEntry> {
-        self.entries.get(&partition_session_id).ok_or_else(|| {
-            YdbError::custom(format!(
-                "topic reader: unknown partition session ({partition_session_id}, {callsite})"
-            ))
-        })
     }
 
     fn entry_mut(
@@ -301,52 +282,12 @@ impl MessageBuffer {
 
         Ok(None)
     }
-
-    fn remove_partition(
-        &mut self,
-        partition_session_id: PartitionSessionId,
-        callsite: &str,
-    ) -> YdbResult<PartitionEntry> {
-        let entry = self.entry(partition_session_id, callsite)?;
-        let partition_id = entry.session.partition_id;
-
-        match self.partition_to_session.get(&partition_id) {
-            Some(stored_session_id) if *stored_session_id == partition_session_id => {}
-            Some(stored_session_id) => {
-                return Err(YdbError::custom(format!(
-                    "topic reader: partition maps to unexpected session (partition {partition_id}, stored session {stored_session_id}, requested session {partition_session_id}, {callsite})"
-                )));
-            }
-            None => {
-                return Err(YdbError::custom(format!(
-                    "topic reader: missing partition mapping ({partition_id}, {callsite})"
-                )));
-            }
-        }
-
-        self.partition_to_session.remove(&partition_id);
-        self.round_robin.remove(partition_session_id);
-
-        self.entries.remove(&partition_session_id).ok_or_else(|| {
-            YdbError::custom(format!(
-                "topic reader: unknown partition session ({partition_session_id}, {callsite})"
-            ))
-        })
-    }
-
-    #[cfg(test)]
-    pub(super) fn replace_partition_mapping(
-        &mut self,
-        partition_id: PartitionId,
-        session_id: PartitionSessionId,
-    ) {
-        self.partition_to_session.insert(partition_id, session_id);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_topic::topicreader::ids::PartitionId;
     use crate::grpc_wrapper::raw_common_types::Timestamp;
     use crate::grpc_wrapper::raw_topic_service::common::codecs::RawCodec;
     use crate::grpc_wrapper::raw_topic_service::stream_read::messages::RawMessageData;
@@ -436,25 +377,55 @@ mod tests {
     }
 
     #[test]
-    fn start_rejects_duplicate_partition_id() {
-        let mut buffer = MessageBuffer::default();
-        buffer.start(session(1, 10)).unwrap();
+    fn sessions_with_the_same_partition_number_are_independent() {
+        for second_topic in ["orders", "payments"] {
+            let mut buffer = MessageBuffer::default();
+            for (id, topic) in [(1, "orders"), (2, second_topic)] {
+                buffer
+                    .start(PartitionSession {
+                        topic: topic.to_owned(),
+                        ..session(id, 0)
+                    })
+                    .unwrap();
+                buffer
+                    .push_raw_batch(raw_batch([(0, 1)]), psid(id), 0, 0)
+                    .unwrap();
+            }
 
-        assert!(buffer.start(session(2, 10)).is_err());
-        assert!(buffer.is_active_session(psid(1)));
-        assert!(!buffer.is_active_session(psid(2)));
-        assert_eq!(buffer.partition_to_session.get(&pid(10)), Some(&psid(1)));
+            buffer.end(end(1, [], [])).unwrap();
+            assert!(buffer.stop(psid(1)));
+            assert!(!buffer.is_active_session(psid(1)));
+            let batch = buffer.pop_batch(1).unwrap().unwrap();
+            let message = &batch.messages[0];
+            assert_eq!(message.get_topic(), second_topic);
+            assert_eq!(message.get_commit_marker().partition_session_id, psid(2));
+            assert!(buffer.pop_batch(1).unwrap().is_none());
+        }
     }
 
     #[test]
-    fn start_rejects_duplicate_partition_session_id() {
+    fn start_rejects_duplicate_partition_session_id_across_topics() {
         let mut buffer = MessageBuffer::default();
-        buffer.start(session(1, 10)).unwrap();
+        buffer
+            .start(PartitionSession {
+                topic: "orders".into(),
+                ..session(1, 0)
+            })
+            .unwrap();
+        buffer
+            .push_raw_batch(raw_batch([(0, 1)]), psid(1), 0, 0)
+            .unwrap();
 
-        assert!(buffer.start(session(1, 20)).is_err());
-        assert!(buffer.is_active_session(psid(1)));
-        assert!(!buffer.partition_to_session.contains_key(&pid(20)));
-        assert_eq!(buffer.partition_to_session.get(&pid(10)), Some(&psid(1)));
+        let error = buffer
+            .start(PartitionSession {
+                topic: "payments".into(),
+                ..session(1, 0)
+            })
+            .unwrap_err();
+        assert!(matches!(error, YdbError::Custom(message)
+            if message == "topic reader start partition session: duplicate partition session (1)"));
+        let batch = buffer.pop_batch(1).unwrap().unwrap();
+        assert_eq!(batch.messages[0].get_topic(), "orders");
     }
 
     #[test]
@@ -634,7 +605,7 @@ mod tests {
             .push_raw_batch(raw_batch([(0, 1)]), psid(2), 0, 0)
             .unwrap();
 
-        buffer.stop(psid(1)).unwrap();
+        assert!(buffer.stop(psid(1)));
 
         let child = buffer.pop_batch(1).unwrap().unwrap();
         assert_eq!(
@@ -679,7 +650,7 @@ mod tests {
 
         buffer.start(session(2, 20)).unwrap();
         buffer.end(end(2, [30], [])).unwrap();
-        buffer.stop(psid(2)).unwrap();
+        assert!(buffer.stop(psid(2)));
 
         buffer.start(session(3, 30)).unwrap();
         buffer
@@ -721,7 +692,7 @@ mod tests {
         buffer
             .push_raw_batch(raw_batch([(0, 1)]), psid(2), 0, 0)
             .unwrap();
-        buffer.stop(psid(1)).unwrap();
+        assert!(buffer.stop(psid(1)));
 
         let batch = buffer.pop_batch(1).unwrap().unwrap();
         assert_eq!(
@@ -731,23 +702,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_unknown_session_is_error() {
+    fn stop_unknown_session_returns_false() {
         let mut buffer = MessageBuffer::default();
-        assert!(buffer.stop(psid(1)).is_err());
-    }
-
-    #[test]
-    fn stop_with_wrong_partition_mapping_returns_error_without_removing_entry() {
-        let mut buffer = MessageBuffer::default();
-        buffer.start(session(1, 10)).unwrap();
-        buffer
-            .push_raw_batch(raw_batch([(0, 1)]), psid(1), 0, 0)
-            .unwrap();
-        buffer.partition_to_session.insert(pid(10), psid(2));
-
-        assert!(buffer.stop(psid(1)).is_err());
-        assert!(buffer.is_active_session(psid(1)));
-        assert_eq!(buffer.partition_to_session.get(&pid(10)), Some(&psid(2)));
+        assert!(!buffer.stop(psid(1)));
     }
 
     #[test]
@@ -794,7 +751,7 @@ mod tests {
         assert!(buffer.is_active_session(psid(1)));
         assert!(buffer.pop_batch(1).unwrap().is_none());
 
-        buffer.stop(psid(1)).unwrap();
+        assert!(buffer.stop(psid(1)));
         assert!(!buffer.is_active_session(psid(1)));
     }
 
