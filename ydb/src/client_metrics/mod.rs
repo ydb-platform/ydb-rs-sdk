@@ -451,8 +451,8 @@ pub(crate) trait MetricsRecorder: Send + Sync {
 /// Default internal [`MetricsRecorder`] implementation.
 ///
 /// Handles are registered through the SDK [`MetricsBackend`]. With no explicit
-/// backend, the `metrics` feature selects the ambient facade adapter; without
-/// that feature the default backend is a no-op.
+/// backend, the `metrics` feature (enabled by default) selects the ambient facade
+/// adapter; without that feature the default backend is a no-op.
 pub(crate) struct DefaultMetricsRecorder {
     names: names::MetricsNames,
 }

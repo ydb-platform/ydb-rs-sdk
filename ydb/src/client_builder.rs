@@ -414,9 +414,10 @@ impl ClientBuilder {
     /// Register SDK metrics into a caller-provided [`MetricsBackend`].
     ///
     /// The backend receives all SDK metric handles with this builder's driver
-    /// name and static metrics labels. With no explicit backend, the `metrics`
-    /// feature selects the ambient `metrics` recorder; without that feature,
-    /// the default recorder is a no-op.
+    /// name and static metrics labels, regardless of whether the `metrics`
+    /// feature is enabled. With no explicit backend, the `metrics` feature
+    /// (enabled by default) selects the ambient `metrics` recorder. Without the
+    /// `metrics` feature, the default recorder is a no-op.
     pub fn with_metrics_recorder<B>(mut self, backend: B) -> Self
     where
         B: MetricsBackend + 'static,

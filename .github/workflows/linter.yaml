@@ -61,6 +61,7 @@ jobs:
         run: |
           cargo check -p ydb --lib --locked
           cargo check -p ydb --lib --locked --all-features
+          cargo check -p ydb --lib --locked --no-default-features
 
       - name: Clippy check
         run: |
