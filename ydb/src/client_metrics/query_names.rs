@@ -167,6 +167,19 @@ mod tests {
             .with_writer(logs.clone())
             .finish();
 
+        // tracing-core 0.1.36's JustOne fast path may use another test thread's
+        // empty default dispatcher and cache this callsite as uninteresting.
+        // Tracking: https://github.com/tokio-rs/tracing/issues/2874.
+        // A second registered dispatcher selects the registry path; a live
+        // dispatcher that rejects the callsite can still affect its interest.
+        // Remove this anchor when tracing-core no longer has that fast path.
+        let _cache_anchor = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+
         tracing::subscriber::with_default(subscriber, || {
             registry.resolve("Bad-Name");
             registry.resolve("Bad-Name");
@@ -175,6 +188,6 @@ mod tests {
         });
 
         let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(logs.matches("invalid query name").count(), 2);
+        assert_eq!(logs.matches("invalid query name").count(), 2, "{logs}");
     }
 }

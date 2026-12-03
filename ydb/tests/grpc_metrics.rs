@@ -11,7 +11,9 @@ mod mock_server;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ydb::{QueryExecutor, TopicReaderOptions, YdbResult};
+use ydb::{
+    AccessTokenCredentials, ClientBuilder, QueryExecutor, TopicReaderOptions, YdbError, YdbResult,
+};
 use ydb_grpc::ydb_proto::topic::stream_read_message::from_client::ClientMessage as ReadFromClient;
 
 use crate::mock_server::handler::{Handler, Incoming};
@@ -143,6 +145,71 @@ async fn grpc_error_metrics_on_failed_rpc() -> YdbResult<()> {
         ),
         1,
         "one failed RPC must increment ydb_grpc_errors_total exactly once"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = QueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = ClientBuilder::new_from_connection_string(format!(
+        "{}{DATABASE}?use_discovery=false",
+        server.endpoint()
+    ))?
+    .with_credentials(AccessTokenCredentials::from("invalid\ntoken"))
+    .with_metrics_recorder(backend(recorder))
+    .build()
+    .await?;
+
+    let result = client
+        .query_client()
+        .exec("SELECT 42 AS val")
+        .timeout(Duration::from_secs(2))
+        .await;
+    let error = match result {
+        Err(YdbError::TransportGRPCStatus(status)) => status,
+        Err(other) => panic!("query must fail with an auth transport status: {other:?}"),
+        Ok(()) => panic!("invalid auth header must fail the query"),
+    };
+    assert_eq!(error.code(), tonic::Code::Unknown);
+    // Tonic exposes the interceptor failure only as an Unknown status. The
+    // auth diagnostic is SDK-owned text, so verify it after the variant and code.
+    assert!(
+        error.message().contains("received bad token"),
+        "query must preserve the auth header error: {error:?}"
+    );
+
+    for name in ["ydb_grpc_requests_total", "ydb_grpc_errors_total"] {
+        assert_eq!(
+            counter_value(&registry, name),
+            0,
+            "credentials failure before the channel must not change {name}"
+        );
+    }
+    assert_eq!(
+        histogram_sample_count(&registry, "ydb_grpc_request_duration_seconds"),
+        0,
+        "credentials failure before the channel must not record RPC duration"
+    );
+    assert_eq!(
+        counter_value(&registry, "ydb_grpc_stream_messages_total"),
+        0,
+        "credentials failure before the channel must not record stream messages"
+    );
+    // Channel-pool initialization happens before Auth runs and is not an RPC.
+    assert_eq!(
+        gauge_value_with_label(&registry, "ydb_grpc_connections", "state", "active"),
+        1.0,
+        "the failed RPC must retain its initialized lazy channel-pool entry"
+    );
+    assert_eq!(
+        histogram_sample_count(&registry, "ydb_grpc_connection_establish_seconds"),
+        1,
+        "channel initialization must remain separate from the rejected RPC"
     );
 
     Ok(())

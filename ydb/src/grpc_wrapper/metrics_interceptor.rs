@@ -78,6 +78,7 @@ impl Drop for CallMeta {
 struct MetricsBody {
     inner: tonic::body::Body,
     call: CallMeta,
+    http_status: http::StatusCode,
 }
 
 impl http_body::Body for MetricsBody {
@@ -92,17 +93,18 @@ impl http_body::Body for MetricsBody {
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(trailers) = frame.trailers_ref() {
-                    let code = grpc_status_from_headers(trailers).unwrap_or(GrpcCode::Unknown);
+                    let code = terminal_grpc_status(trailers, this.http_status);
                     this.call.complete(code);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
-                this.call.complete(GrpcCode::Unknown);
+                this.call.complete(error.code().into());
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                this.call.complete(GrpcCode::Unknown);
+                this.call
+                    .complete(grpc_status_from_http_status(this.http_status));
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -161,10 +163,12 @@ impl GrpcInterceptor for MetricsInterceptor {
                     meta.complete(code);
                     Ok(response)
                 } else {
+                    let http_status = response.status();
                     let (parts, body) = response.into_parts();
                     let body = tonic::body::Body::new(MetricsBody {
                         inner: body,
                         call: meta,
+                        http_status,
                     });
                     Ok(http::Response::from_parts(parts, body))
                 }
@@ -198,167 +202,143 @@ fn authority_label(uri: &http::Uri) -> &str {
     uri.authority().map(|a| a.as_str()).unwrap_or("unknown")
 }
 
-type ServiceMethodCache = RwLock<HashMap<String, (Arc<str>, Arc<str>)>>;
-type EndpointCache = RwLock<HashMap<String, Arc<str>>>;
+macro_rules! define_grpc_codes {
+    ($( $variant:ident => ($tonic:path, $label:literal) ),+ $(,)?) => {
+        /// gRPC status codes with Prometheus-friendly snake-case label names.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(crate) enum GrpcCode {
+            $($variant),+
+        }
 
-/// gRPC status codes with Prometheus-friendly snake-case label names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum GrpcCode {
-    Ok,
-    Cancelled,
-    Unknown,
-    InvalidArgument,
-    DeadlineExceeded,
-    NotFound,
-    AlreadyExists,
-    PermissionDenied,
-    ResourceExhausted,
-    FailedPrecondition,
-    Aborted,
-    OutOfRange,
-    Unimplemented,
-    Internal,
-    Unavailable,
-    DataLoss,
-    Unauthenticated,
+        impl GrpcCode {
+            #[cfg(test)]
+            const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub(crate) fn as_label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label),+
+                }
+            }
+
+            /// Inverse of [`Self::as_label`], for mapping label strings back to
+            /// the closed code set (used by the metric handle caches). Returns
+            /// `None` for values outside the set.
+            pub(crate) fn from_label(label: &str) -> Option<Self> {
+                match label {
+                    $($label => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<tonic::Code> for GrpcCode {
+            fn from(code: tonic::Code) -> Self {
+                match code {
+                    $($tonic => Self::$variant),+
+                }
+            }
+        }
+    };
 }
 
-impl GrpcCode {
-    pub(crate) fn as_label(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Cancelled => "cancelled",
-            Self::Unknown => "unknown",
-            Self::InvalidArgument => "invalid_argument",
-            Self::DeadlineExceeded => "deadline_exceeded",
-            Self::NotFound => "not_found",
-            Self::AlreadyExists => "already_exists",
-            Self::PermissionDenied => "permission_denied",
-            Self::ResourceExhausted => "resource_exhausted",
-            Self::FailedPrecondition => "failed_precondition",
-            Self::Aborted => "aborted",
-            Self::OutOfRange => "out_of_range",
-            Self::Unimplemented => "unimplemented",
-            Self::Internal => "internal",
-            Self::Unavailable => "unavailable",
-            Self::DataLoss => "data_loss",
-            Self::Unauthenticated => "unauthenticated",
-        }
-    }
-
-    /// Inverse of [`Self::as_label`], for mapping label strings back to the
-    /// closed code set (used by the metric handle caches). Returns `None` for
-    /// values outside the set.
-    pub(crate) fn from_label(label: &str) -> Option<Self> {
-        let code = match label {
-            "ok" => Self::Ok,
-            "cancelled" => Self::Cancelled,
-            "unknown" => Self::Unknown,
-            "invalid_argument" => Self::InvalidArgument,
-            "deadline_exceeded" => Self::DeadlineExceeded,
-            "not_found" => Self::NotFound,
-            "already_exists" => Self::AlreadyExists,
-            "permission_denied" => Self::PermissionDenied,
-            "resource_exhausted" => Self::ResourceExhausted,
-            "failed_precondition" => Self::FailedPrecondition,
-            "aborted" => Self::Aborted,
-            "out_of_range" => Self::OutOfRange,
-            "unimplemented" => Self::Unimplemented,
-            "internal" => Self::Internal,
-            "unavailable" => Self::Unavailable,
-            "data_loss" => Self::DataLoss,
-            "unauthenticated" => Self::Unauthenticated,
-            _ => return None,
-        };
-        Some(code)
-    }
-
-    fn from_i32(value: i32) -> Self {
-        match value {
-            0 => Self::Ok,
-            1 => Self::Cancelled,
-            2 => Self::Unknown,
-            3 => Self::InvalidArgument,
-            4 => Self::DeadlineExceeded,
-            5 => Self::NotFound,
-            6 => Self::AlreadyExists,
-            7 => Self::PermissionDenied,
-            8 => Self::ResourceExhausted,
-            9 => Self::FailedPrecondition,
-            10 => Self::Aborted,
-            11 => Self::OutOfRange,
-            12 => Self::Unimplemented,
-            13 => Self::Internal,
-            14 => Self::Unavailable,
-            15 => Self::DataLoss,
-            16 => Self::Unauthenticated,
-            _ => Self::Unknown,
-        }
-    }
+// One list drives the enum, labels, test coverage, and exhaustive tonic mapping.
+define_grpc_codes! {
+    Ok => (tonic::Code::Ok, "ok"),
+    Cancelled => (tonic::Code::Cancelled, "cancelled"),
+    Unknown => (tonic::Code::Unknown, "unknown"),
+    InvalidArgument => (tonic::Code::InvalidArgument, "invalid_argument"),
+    DeadlineExceeded => (tonic::Code::DeadlineExceeded, "deadline_exceeded"),
+    NotFound => (tonic::Code::NotFound, "not_found"),
+    AlreadyExists => (tonic::Code::AlreadyExists, "already_exists"),
+    PermissionDenied => (tonic::Code::PermissionDenied, "permission_denied"),
+    ResourceExhausted => (tonic::Code::ResourceExhausted, "resource_exhausted"),
+    FailedPrecondition => (tonic::Code::FailedPrecondition, "failed_precondition"),
+    Aborted => (tonic::Code::Aborted, "aborted"),
+    OutOfRange => (tonic::Code::OutOfRange, "out_of_range"),
+    Unimplemented => (tonic::Code::Unimplemented, "unimplemented"),
+    Internal => (tonic::Code::Internal, "internal"),
+    Unavailable => (tonic::Code::Unavailable, "unavailable"),
+    DataLoss => (tonic::Code::DataLoss, "data_loss"),
+    Unauthenticated => (tonic::Code::Unauthenticated, "unauthenticated"),
 }
 
 /// Read a terminal gRPC status from response headers or trailers.
 ///
-/// `None` means the status has not arrived yet (or the stream ended without
-/// one); it must not be interpreted as a successful RPC.
+/// An absent `grpc-status` returns `None`, allowing the HTTP fallback. A present
+/// malformed or unrecognized status returns `Some(GrpcCode::Unknown)`, so the
+/// HTTP fallback does not replace it. `None` must not imply a successful RPC.
 fn grpc_status_from_headers(headers: &http::HeaderMap) -> Option<GrpcCode> {
-    headers.get("grpc-status").map(|value| {
-        value
-            .to_str()
-            .ok()
-            .and_then(|value| value.parse::<i32>().ok())
-            .map(GrpcCode::from_i32)
-            .unwrap_or(GrpcCode::Unknown)
-    })
+    headers
+        .get("grpc-status")
+        .map(|value| tonic::Code::from_bytes(value.as_bytes()).into())
+}
+
+/// Resolve terminal status using tonic's HTTP error-status mapping when no
+/// `grpc-status` was supplied. Statuses outside that mapping, including HTTP
+/// 200, are recorded as `unknown` by the SDK. A present malformed status remains
+/// `unknown` and does not trigger the HTTP mapping.
+fn terminal_grpc_status(headers: &http::HeaderMap, http_status: http::StatusCode) -> GrpcCode {
+    grpc_status_from_headers(headers).unwrap_or_else(|| grpc_status_from_http_status(http_status))
+}
+
+/// Map HTTP error statuses exactly as tonic does when `grpc-status` is absent.
+/// Statuses outside this error mapping, including HTTP 200, become `unknown`.
+fn grpc_status_from_http_status(status: http::StatusCode) -> GrpcCode {
+    match status {
+        http::StatusCode::BAD_REQUEST => GrpcCode::Internal,
+        http::StatusCode::UNAUTHORIZED => GrpcCode::Unauthenticated,
+        http::StatusCode::FORBIDDEN => GrpcCode::PermissionDenied,
+        http::StatusCode::NOT_FOUND => GrpcCode::Unimplemented,
+        http::StatusCode::TOO_MANY_REQUESTS
+        | http::StatusCode::BAD_GATEWAY
+        | http::StatusCode::SERVICE_UNAVAILABLE
+        | http::StatusCode::GATEWAY_TIMEOUT => GrpcCode::Unavailable,
+        _ => GrpcCode::Unknown,
+    }
+}
+
+/// Lazily initialized process-wide cache of canonical label values.
+type InternCache<T> = OnceLock<RwLock<HashMap<String, T>>>;
+
+/// Return the canonical value for `key`, allocating the key only on a read miss.
+///
+/// The write-side `entry` preserves the first value installed by racing callers.
+/// Poisoned locks are recovered without changing the interning guarantee.
+fn intern_cached<T: Clone>(cache: &InternCache<T>, key: &str, init: impl FnOnce() -> T) -> T {
+    let cache = cache.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+    {
+        return hit;
+    }
+
+    cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(key.to_string())
+        .or_insert_with(init)
+        .clone()
 }
 
 /// Interned `(service, method)` pair for a gRPC path, shared by request and
 /// stream-message metrics so both expose identical canonical labels.
 pub(crate) fn parse_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
-    static CACHE: OnceLock<ServiceMethodCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-    if let Some(hit) = cache
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(path)
-        .cloned()
-    {
-        return hit;
-    }
-
-    let mut segments = path.trim_start_matches('/').split('/').rev();
-    let method = segments.next().unwrap_or("unknown");
-    let service = segments.next().unwrap_or("unknown");
-    let parsed = (Arc::from(service), Arc::from(method));
-
-    cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path.to_string(), parsed.clone());
-    parsed
+    static CACHE: InternCache<(Arc<str>, Arc<str>)> = OnceLock::new();
+    intern_cached(&CACHE, path, || {
+        let mut segments = path.trim_start_matches('/').split('/').rev();
+        let method = segments.next().unwrap_or("unknown");
+        let service = segments.next().unwrap_or("unknown");
+        (Arc::from(service), Arc::from(method))
+    })
 }
 
 /// Interned endpoint label (authority), shared across calls.
 pub(crate) fn intern_endpoint(value: &str) -> Arc<str> {
-    static CACHE: OnceLock<EndpointCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-    if let Some(hit) = cache
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(value)
-        .cloned()
-    {
-        return hit;
-    }
-
-    let interned: Arc<str> = Arc::from(value);
-    cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(value.to_string(), interned.clone());
-    interned
+    static CACHE: InternCache<Arc<str>> = OnceLock::new();
+    intern_cached(&CACHE, value, || Arc::from(value))
 }
 
 #[cfg(test)]
@@ -403,7 +383,15 @@ mod tests {
         headers: &[(&str, &str)],
         frames: Vec<TestFrameResult>,
     ) -> ChannelResponse {
-        let mut builder = http::Response::builder();
+        response_with_status_and_frames(http::StatusCode::OK, headers, frames)
+    }
+
+    fn response_with_status_and_frames(
+        status: http::StatusCode,
+        headers: &[(&str, &str)],
+        frames: Vec<TestFrameResult>,
+    ) -> ChannelResponse {
+        let mut builder = http::Response::builder().status(status);
         for (key, value) in headers {
             builder = builder.header(*key, *value);
         }
@@ -412,10 +400,14 @@ mod tests {
     }
 
     fn trailers(code: i32) -> TestFrameResult {
+        trailers_with_value(&code.to_string())
+    }
+
+    fn trailers_with_value(value: &str) -> TestFrameResult {
         let mut headers = http::HeaderMap::new();
         headers.insert(
             "grpc-status",
-            http::HeaderValue::from_str(&code.to_string()).expect("valid gRPC status"),
+            http::HeaderValue::from_str(value).expect("valid gRPC status header"),
         );
         Ok(http_body::Frame::trailers(headers))
     }
@@ -430,6 +422,26 @@ mod tests {
             .collect()
             .await
             .expect("test response body must succeed");
+    }
+
+    async fn consume_query_rpc(
+        status: http::StatusCode,
+        frames: Vec<TestFrameResult>,
+    ) -> Arc<TestRecorder> {
+        let (interceptor, recorder) = interceptor_with_recorder();
+        let mut metadata: RequestMetadata = None;
+        let _ = interceptor.on_call(
+            &mut metadata,
+            fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "host:2135"),
+        );
+        let response = interceptor
+            .on_feature_poll_ready(
+                &mut metadata,
+                Ok(response_with_status_and_frames(status, &[], frames)),
+            )
+            .expect("response must pass through");
+        consume_body(response).await;
+        recorder
     }
 
     #[tokio::test]
@@ -539,7 +551,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_frame_error_without_grpc_status_is_unknown() {
+    async fn body_frame_error_uses_tonic_status_code() {
         let (interceptor, recorder) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
@@ -557,10 +569,19 @@ mod tests {
             .expect("response must pass through");
         assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
 
-        let result = response.into_body().collect().await;
-        assert!(result.is_err(), "the body frame error must propagate");
+        let error = response
+            .into_body()
+            .collect()
+            .await
+            .expect_err("the body frame error must propagate unchanged");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "body failed");
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "unknown"),
+            recorder.counter_value_with_label(
+                "ydb_grpc_requests_total",
+                "grpc_code",
+                "unavailable"
+            ),
             1
         );
         assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
@@ -572,23 +593,134 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_eos_without_grpc_status_is_unknown() {
+    async fn events_after_terminal_trailers_do_not_record_again() {
         let (interceptor, recorder) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "host:2135"),
+            fake_request(TOPIC_STREAM_READ_PATH, "host:2135"),
         );
         let response = interceptor
-            .on_feature_poll_ready(&mut metadata, Ok(fake_response(&[])))
+            .on_feature_poll_ready(
+                &mut metadata,
+                Ok(response_with_frames(
+                    &[],
+                    vec![
+                        trailers(0),
+                        trailers(14),
+                        Err(tonic::Status::unavailable("after terminal")),
+                    ],
+                )),
+            )
             .expect("response must pass through");
 
-        consume_body(response).await;
+        let error = response
+            .into_body()
+            .collect()
+            .await
+            .expect_err("the post-terminal body error must propagate unchanged");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(error.message(), "after terminal");
+        assert_eq!(
+            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "ok"),
+            1,
+            "the first terminal trailers must determine the recorded status"
+        );
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 0);
+        assert_eq!(
+            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn http_200_without_grpc_status_is_recorded_as_unknown() {
+        let recorder = consume_query_rpc(http::StatusCode::OK, Vec::new()).await;
         assert_eq!(
             recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "unknown"),
             1
         );
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
         assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(
+            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_grpc_status_takes_priority_over_http_status() {
+        let recorder =
+            consume_query_rpc(http::StatusCode::SERVICE_UNAVAILABLE, vec![trailers(13)]).await;
+        assert_eq!(
+            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "internal"),
+            1
+        );
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+    }
+
+    #[tokio::test]
+    async fn http_error_status_fallback_matches_tonic_mapping() {
+        let mut failures = Vec::new();
+        for (status, expected) in [
+            (http::StatusCode::BAD_REQUEST, "internal"),
+            (http::StatusCode::UNAUTHORIZED, "unauthenticated"),
+            (http::StatusCode::FORBIDDEN, "permission_denied"),
+            (http::StatusCode::NOT_FOUND, "unimplemented"),
+            (http::StatusCode::TOO_MANY_REQUESTS, "unavailable"),
+            (http::StatusCode::INTERNAL_SERVER_ERROR, "unknown"),
+            (http::StatusCode::BAD_GATEWAY, "unavailable"),
+            (http::StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            (http::StatusCode::GATEWAY_TIMEOUT, "unavailable"),
+        ] {
+            let recorder = consume_query_rpc(status, Vec::new()).await;
+            let mapped =
+                recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", expected);
+            let requests = recorder.counter_value("ydb_grpc_requests_total");
+            if mapped != 1 || requests != 1 {
+                failures.push(format!(
+                    "HTTP {status}: expected grpc_code={expected} and one request; \
+                     mapped={mapped}, requests={requests}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "HTTP status fallback failures:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_or_unknown_grpc_status_remains_unknown_without_http_fallback() {
+        let mut failures = Vec::new();
+        for value in ["not-a-number", "+0", "014", "+14", "99"] {
+            let recorder = consume_query_rpc(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                vec![trailers_with_value(value)],
+            )
+            .await;
+            let unknown = recorder.counter_value_with_label(
+                "ydb_grpc_requests_total",
+                "grpc_code",
+                "unknown",
+            );
+            let requests = recorder.counter_value("ydb_grpc_requests_total");
+            let errors = recorder.counter_value("ydb_grpc_errors_total");
+            if unknown != 1 || requests != 1 || errors != 1 {
+                failures.push(format!(
+                    "grpc-status {value:?}: expected unknown/requests/errors = 1/1/1; \
+                     got {unknown}/{requests}/{errors}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "malformed or unrecognized grpc-status failures:\n{}",
+            failures.join("\n")
+        );
     }
 
     #[test]
@@ -717,6 +849,48 @@ mod tests {
         );
     }
 
+    fn run_concurrent_interning<T, F>(intern: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn() -> T + Sync,
+    {
+        const THREADS: usize = 16;
+        let barrier = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let barrier = &barrier;
+                    let intern = &intern;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        intern()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("interning thread must not panic"))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn concurrent_endpoint_interning_returns_one_canonical_arc() {
+        let endpoints = run_concurrent_interning(|| intern_endpoint("concurrent-host:2135"));
+        for endpoint in &endpoints[1..] {
+            assert!(Arc::ptr_eq(&endpoints[0], endpoint));
+        }
+    }
+
+    #[test]
+    fn concurrent_path_interning_returns_one_canonical_arc_pair() {
+        let paths = run_concurrent_interning(|| parse_grpc_path("/concurrent.Service/Execute"));
+        for (service, method) in &paths[1..] {
+            assert!(Arc::ptr_eq(&paths[0].0, service));
+            assert!(Arc::ptr_eq(&paths[0].1, method));
+        }
+    }
+
     #[test]
     fn path_parsing_and_interning() {
         let (service, method) = parse_grpc_path("/ydb.api.v1.QueryService/ExecuteQuery");
@@ -734,20 +908,39 @@ mod tests {
 
     #[test]
     fn grpc_code_mapping_covers_known_codes() {
-        assert_eq!(GrpcCode::from_i32(0).as_label(), "ok");
-        assert_eq!(GrpcCode::from_i32(4).as_label(), "deadline_exceeded");
-        assert_eq!(GrpcCode::from_i32(14).as_label(), "unavailable");
-        assert_eq!(GrpcCode::from_i32(99).as_label(), "unknown");
+        for (tonic_code, expected) in [
+            (tonic::Code::Ok, GrpcCode::Ok),
+            (tonic::Code::Cancelled, GrpcCode::Cancelled),
+            (tonic::Code::Unknown, GrpcCode::Unknown),
+            (tonic::Code::InvalidArgument, GrpcCode::InvalidArgument),
+            (tonic::Code::DeadlineExceeded, GrpcCode::DeadlineExceeded),
+            (tonic::Code::NotFound, GrpcCode::NotFound),
+            (tonic::Code::AlreadyExists, GrpcCode::AlreadyExists),
+            (tonic::Code::PermissionDenied, GrpcCode::PermissionDenied),
+            (tonic::Code::ResourceExhausted, GrpcCode::ResourceExhausted),
+            (
+                tonic::Code::FailedPrecondition,
+                GrpcCode::FailedPrecondition,
+            ),
+            (tonic::Code::Aborted, GrpcCode::Aborted),
+            (tonic::Code::OutOfRange, GrpcCode::OutOfRange),
+            (tonic::Code::Unimplemented, GrpcCode::Unimplemented),
+            (tonic::Code::Internal, GrpcCode::Internal),
+            (tonic::Code::Unavailable, GrpcCode::Unavailable),
+            (tonic::Code::DataLoss, GrpcCode::DataLoss),
+            (tonic::Code::Unauthenticated, GrpcCode::Unauthenticated),
+        ] {
+            assert_eq!(GrpcCode::from(tonic_code), expected, "code {tonic_code:?}");
+        }
+        assert_eq!(
+            GrpcCode::from(tonic::Code::from_bytes(b"99")),
+            GrpcCode::Unknown
+        );
     }
 
     #[test]
     fn grpc_code_from_label_round_trips() {
-        for code in [
-            GrpcCode::Ok,
-            GrpcCode::DeadlineExceeded,
-            GrpcCode::Unavailable,
-            GrpcCode::Unauthenticated,
-        ] {
+        for &code in GrpcCode::ALL {
             assert_eq!(GrpcCode::from_label(code.as_label()), Some(code));
         }
         assert_eq!(GrpcCode::from_label("not-a-grpc-code"), None);
