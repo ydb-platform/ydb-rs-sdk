@@ -1,6 +1,7 @@
 use crate::client_common::{DBCredentials, TokenCache};
 use crate::client_metrics::{
-    DefaultMetricsRecorder, MetricsBackend, MetricsDetail, MetricsRecorder,
+    DRIVER_NAME_LABEL_KEY, DefaultMetricsRecorder, MetricsBackend, MetricsDetail, MetricsRecorder,
+    RESERVED_METRIC_LABEL_KEYS,
 };
 use crate::client_topic::compression::Executor;
 use crate::credentials::{
@@ -453,8 +454,11 @@ impl ClientBuilder {
     /// `build()` time, so keep them static and low-cardinality (e.g. `env`,
     /// `app`); high-cardinality values inflate the metrics backend.
     ///
-    /// The `driver_name` key is reserved; use [`ClientBuilder::with_driver_name`]
-    /// instead. Duplicate keys and the reserved key make `build()` fail.
+    /// Reserved SDK-owned keys are `driver_name`, `endpoint`, `service`, `method`,
+    /// `grpc_code`, `direction`, `state`, `result`, `reason`, `operation`,
+    /// `status_code`, and `query_name`. Use [`ClientBuilder::with_driver_name`]
+    /// instead of adding `driver_name` here. Duplicate or reserved keys make
+    /// `build()` fail before metric registration.
     pub fn with_metrics_label<K: Into<String>, V: Into<String>>(
         mut self,
         key: K,
@@ -466,9 +470,8 @@ impl ClientBuilder {
 
     /// Add a set of static labels attached to all SDK metrics, in iteration order.
     ///
-    /// Same semantics as [`ClientBuilder::with_metrics_label`]; may be called
-    /// repeatedly and preserves call order. Duplicate keys and the reserved
-    /// `driver_name` key make `build()` fail.
+    /// Same semantics as [`ClientBuilder::with_metrics_label`], including
+    /// duplicate and reserved-key validation before metric registration.
     pub fn with_metrics_labels<I, K, V>(mut self, labels: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -501,16 +504,20 @@ impl ClientBuilder {
 }
 
 /// Check user-supplied static metric labels before any work is done in `build()`:
-/// the `driver_name` key is reserved for the SDK, and duplicate keys would produce
-/// ambiguous metric series.
+/// SDK-owned keys and duplicate keys would produce ambiguous metric series.
 fn validate_metrics_labels(labels: &[(String, String)]) -> YdbResult<()> {
-    let mut seen: HashSet<&str> = HashSet::from(["driver_name"]);
+    let mut seen = HashSet::new();
     for (key, _) in labels {
-        if key == "driver_name" {
-            return Err(YdbError::Custom(
-                "reserved metrics label key 'driver_name'; use ClientBuilder::with_driver_name instead"
-                    .to_string(),
-            ));
+        if RESERVED_METRIC_LABEL_KEYS.contains(&key.as_str()) {
+            let message = if key == DRIVER_NAME_LABEL_KEY {
+                format!(
+                    "reserved metrics label key '{key}' (SDK-owned); \
+                     use ClientBuilder::with_driver_name instead"
+                )
+            } else {
+                format!("reserved metrics label key '{key}' (SDK-owned)")
+            };
+            return Err(YdbError::Custom(message));
         }
         if !seen.insert(key.as_str()) {
             return Err(YdbError::Custom(format!(
@@ -540,7 +547,34 @@ impl FromStr for ClientBuilder {
 mod test {
     use std::time::Duration;
 
+    use super::validate_metrics_labels;
+    use crate::client_metrics::RESERVED_METRIC_LABEL_KEYS;
     use crate::{ClientBuilder, HasGrpcOptions, YdbError, YdbResult};
+
+    #[test]
+    fn every_reserved_metrics_label_key_is_rejected() {
+        let failures: Vec<String> = RESERVED_METRIC_LABEL_KEYS
+            .iter()
+            .filter_map(|key| {
+                let labels = [((*key).to_string(), "blue".to_string())];
+                let expected = format!("reserved metrics label key '{key}'");
+                match validate_metrics_labels(&labels) {
+                    Err(YdbError::Custom(message)) if message.contains(&expected) => None,
+                    Err(YdbError::Custom(message)) => Some(format!(
+                        "unexpected validation error for {key:?}: {message}"
+                    )),
+                    Err(error) => Some(format!("unexpected error for {key:?}: {error:?}")),
+                    Ok(()) => Some(format!("reserved key {key:?} was not rejected")),
+                }
+            })
+            .collect();
+
+        assert!(
+            failures.is_empty(),
+            "reserved-key validation failures:\n{}",
+            failures.join("\n")
+        );
+    }
 
     #[test]
     fn database_from_path() -> YdbResult<()> {

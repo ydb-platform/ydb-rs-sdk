@@ -27,6 +27,25 @@ use endpoints::EndpointKey;
 use interning::{intern, resolve};
 use query_names::QueryNameRegistry;
 
+/// SDK-owned driver name label key with its dedicated builder setter.
+pub(crate) const DRIVER_NAME_LABEL_KEY: &str = "driver_name";
+
+/// Label keys owned by SDK metric series and rejected as user static labels.
+pub(crate) const RESERVED_METRIC_LABEL_KEYS: &[&str] = &[
+    DRIVER_NAME_LABEL_KEY,
+    "endpoint",
+    "service",
+    "method",
+    "grpc_code",
+    "direction",
+    "state",
+    "result",
+    "reason",
+    "operation",
+    "status_code",
+    "query_name",
+];
+
 /// Connection state label for the `ydb_grpc_connections` gauge.
 ///
 /// The `idle` state from the metrics spec is not emitted: pool channels are created
@@ -1013,6 +1032,52 @@ mod tests {
             self.push(description, labels);
             backend::noop_histogram()
         }
+    }
+
+    #[test]
+    fn reserved_label_keys_cover_all_registered_sdk_series() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder = DefaultMetricsRecorder::from_parts(
+            None,
+            Vec::new(),
+            Some(Arc::clone(&capture) as Arc<dyn MetricsBackend>),
+        )
+        .with_metrics_detail(MetricsDetail::Endpoints);
+
+        recorder.grpc_connections_add("host:2135", GrpcConnectionState::Active, 1.0);
+        recorder.grpc_connection_establish("host:2135", true, Duration::from_millis(1));
+        recorder.grpc_request(
+            "host:2135",
+            "Ydb.Query.V1.QueryService",
+            "ExecuteQuery",
+            "ok",
+            Duration::from_millis(1),
+        );
+        recorder.grpc_stream_message(
+            "host:2135",
+            "Ydb.Query.V1.QueryService",
+            "ExecuteQuery",
+            StreamDirection::Sent,
+        );
+        recorder.query_operation_error(QueryOperation::Exec, "ABORTED");
+        recorder.query_named_operation("named_query", true, Duration::from_millis(1));
+        recorder.query_named_operation_error("named_query", "ABORTED");
+        recorder.query_named_operation_result("named_query", 1, 1);
+
+        let registered_keys: std::collections::BTreeSet<String> = capture
+            .registered()
+            .into_iter()
+            .flat_map(|metric| metric.labels)
+            .map(|(key, _)| key)
+            .collect();
+        let reserved_keys: std::collections::BTreeSet<String> = RESERVED_METRIC_LABEL_KEYS
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect();
+        assert_eq!(
+            registered_keys, reserved_keys,
+            "every registered SDK label key must be reserved, with no stale reserved keys"
+        );
     }
 
     fn expected_metric_names() -> Vec<&'static str> {

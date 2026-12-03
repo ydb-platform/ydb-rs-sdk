@@ -9,7 +9,7 @@ use crate::client_metrics::backend::{
 use crate::client_metrics::dynamic::DynamicCaches;
 use crate::client_metrics::endpoints::EndpointRegistry;
 use crate::client_metrics::{
-    QueryOperation, QueryTransactionResult, SessionPoolAcquireResult,
+    DRIVER_NAME_LABEL_KEY, QueryOperation, QueryTransactionResult, SessionPoolAcquireResult,
     SessionPoolAttachStreamCloseReason, SessionPoolCloseReason,
 };
 
@@ -29,7 +29,7 @@ pub(crate) fn base_labels(
     extra_labels: Vec<(String, String)>,
 ) -> Vec<MetricLabel> {
     let mut labels = vec![MetricLabel::new(
-        "driver_name",
+        DRIVER_NAME_LABEL_KEY,
         driver_name.unwrap_or_else(|| DEFAULT_DRIVER_NAME.to_string()),
     )];
     labels.extend(

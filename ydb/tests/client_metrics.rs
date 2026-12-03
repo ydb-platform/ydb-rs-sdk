@@ -167,32 +167,96 @@ async fn driver_name_with_custom_labels() -> YdbResult<()> {
 
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn reserved_metrics_label_key_rejected() {
-    let result = ClientBuilder::new_from_connection_string("grpc://localhost:2135/local")
+async fn reserved_metrics_label_keys_rejected_without_registrations() {
+    let mut failures = Vec::new();
+    for key in [
+        "driver_name",
+        "endpoint",
+        "service",
+        "method",
+        "grpc_code",
+        "direction",
+        "state",
+        "result",
+        "reason",
+        "operation",
+        "status_code",
+        "query_name",
+    ] {
+        let (registry, recorder) = test_recorder();
+        let result = ClientBuilder::new_from_connection_string(
+            "grpc://localhost:2135/local?use_discovery=false",
+        )
         .expect("valid connection string")
-        .with_metrics_label("driver_name", "x")
+        .with_metrics_label(key, "blue")
+        .with_metrics_recorder(backend(recorder))
         .build()
         .await;
 
+        let message = match result {
+            Err(YdbError::Custom(message)) => Some(message),
+            Err(error) => {
+                failures.push(format!(
+                    "unexpected error for reserved key {key:?}: {error:?}"
+                ));
+                None
+            }
+            Ok(_) => {
+                failures.push(format!("build() accepted the reserved {key:?} label key"));
+                None
+            }
+        };
+        if let Some(message) = message {
+            let expected = format!("reserved metrics label key '{key}'");
+            if !message.contains(&expected) {
+                failures.push(format!(
+                    "unexpected validation error for {key:?}: {message}"
+                ));
+            }
+            if key == "driver_name" && !message.contains("with_driver_name") {
+                failures.push(format!(
+                    "the driver_name error must suggest the dedicated setter: {message}"
+                ));
+            }
+        }
+        if !registry.gather().is_empty() {
+            failures.push(format!("failed validation registered metrics for {key:?}"));
+        }
+    }
+
     assert!(
-        matches!(result, Err(YdbError::Custom(_))),
-        "build() must reject the reserved 'driver_name' label key"
+        failures.is_empty(),
+        "reserved-key validation failures:\n{}",
+        failures.join("\n")
     );
 }
 
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn duplicate_metrics_label_keys_rejected() {
-    let result = ClientBuilder::new_from_connection_string("grpc://localhost:2135/local")
-        .expect("valid connection string")
-        .with_metrics_label("env", "prod")
-        .with_metrics_label("env", "dev")
-        .build()
-        .await;
+async fn duplicate_metrics_label_keys_rejected_without_registrations() {
+    let (registry, recorder) = test_recorder();
+    let result = ClientBuilder::new_from_connection_string(
+        "grpc://localhost:2135/local?use_discovery=false",
+    )
+    .expect("valid connection string")
+    .with_metrics_label("env", "prod")
+    .with_metrics_label("env", "dev")
+    .with_metrics_recorder(backend(recorder))
+    .build()
+    .await;
 
+    let message = match result {
+        Err(YdbError::Custom(message)) => message,
+        Err(error) => panic!("unexpected error for a duplicate label key: {error:?}"),
+        Ok(_) => panic!("build() accepted duplicate metrics label keys"),
+    };
     assert!(
-        matches!(result, Err(YdbError::Custom(_))),
-        "build() must reject duplicate metrics label keys"
+        message.contains("duplicate metrics label key 'env'"),
+        "unexpected duplicate-key validation error: {message}"
+    );
+    assert!(
+        registry.gather().is_empty(),
+        "failed duplicate-key validation must not register metrics"
     );
 }
 
