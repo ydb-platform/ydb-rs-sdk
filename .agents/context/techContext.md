@@ -36,7 +36,7 @@ CI uses `ydbplatform/local-ydb:nightly` (see `rust-tests.yml`); image tag may di
 
 | Workflow | Trigger | What it runs |
 |----------|---------|--------------|
-| `linter.yaml` | push/PR to `master` | Formatting, Clippy, Cargo dependency lints and pinned cargo-machete on Rust 1.100.0; protobuf regeneration on MSRV |
+| `linter.yaml` | push/PR to `master` | Formatting, Clippy and dependency usage checks on Rust 1.100.0; protobuf regeneration on MSRV |
 | `rust-tests.yml` | push/PR + nightly cron | `cargo test --workspace --doc`, `cargo test --include-ignored` against `local-ydb:nightly` on MSRV and Rust 1.100.0 |
 | `publish-crate.yml` | manual dispatch | version bump + crates.io publish on Rust 1.100.0 |
 | `slo.yml` | PR label `SLO` + manual dispatch | SLO tests via `ydb-slo-action` v2; workload Docker images build on Rust 1.100.0 |
