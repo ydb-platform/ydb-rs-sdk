@@ -62,6 +62,16 @@ jobs:
           cargo check -p ydb --lib --locked
           cargo check -p ydb --lib --locked --all-features
 
+      - name: Unused dependencies
+        run: |
+          # Includes the build-dependency fix after 0.10.1; metadata also checks dev-dependencies.
+          cargo install cargo-machete --git https://github.com/bnjbvr/cargo-machete.git --rev 0d7b0dba9fa90eff25b0af9b787bd31f1062e10a --locked
+          # ydb-grpc-helpers is deprecated and outside this workspace.
+          cargo machete --with-metadata --skip-target-dir --skip ydb-grpc-helpers
+          git diff --exit-code -- Cargo.lock
+          # regenerate-sources is covered by check-grpc-build, not this source check.
+          CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets --locked --features ydb/force-exhaustive-all
+
       - name: Clippy check
         run: |
           cargo clippy --workspace --all-targets --no-deps --exclude=ydb-grpc -- -D warnings
