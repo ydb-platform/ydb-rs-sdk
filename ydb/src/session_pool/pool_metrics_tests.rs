@@ -15,7 +15,7 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use crate::client_metrics::test_recorder::TestRecorder;
-use crate::session_pool::{SessionPool, SessionPoolSettings};
+use crate::session_pool::{SessionPool, SessionPoolLease, SessionPoolSettings};
 use std::sync::Arc;
 
 fn bench_pool(settings: SessionPoolSettings) -> (SessionPool, Arc<TestRecorder>) {
@@ -26,6 +26,10 @@ fn bench_pool(settings: SessionPoolSettings) -> (SessionPool, Arc<TestRecorder>)
 
 fn gauge(recorder: &TestRecorder, name: &str, state: &str) -> f64 {
     recorder.gauge_value_with_label(name, "state", state)
+}
+
+fn close_count(recorder: &TestRecorder, reason: &str) -> u64 {
+    recorder.counter_value_with_label("ydb_session_pool_sessions_closed_total", "reason", reason)
 }
 
 /// Expected metric state computed from the test's own operations, independent of
@@ -478,30 +482,57 @@ async fn close_reasons_are_recorded() {
     assert_gauges_match_stats(&pool, &recorder);
 }
 
-#[tokio::test]
-async fn abnormal_drop_preserves_keepalive_failure_reason() {
+async fn assert_invalidated_session_close(
+    invalidate: fn(&mut SessionPoolLease),
+    return_to_pool: bool,
+    expected_reason: &str,
+    other_reason: &str,
+) {
     let (pool, recorder) = bench_pool(SessionPoolSettings::new().with_limit(1));
     let mut lease = pool.acquire_explicit().await.expect("acquire");
-    lease.invalidate_keepalive();
-    drop(lease);
+    invalidate(&mut lease);
+    if return_to_pool {
+        lease.return_to_pool();
+    } else {
+        drop(lease);
+    }
 
-    assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "keepalive_failed"
-        ),
-        1
-    );
-    assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "bad_session"
-        ),
-        0
-    );
+    assert_eq!(close_count(&recorder, expected_reason), 1);
+    assert_eq!(close_count(&recorder, other_reason), 0);
     assert_gauges_match_stats(&pool, &recorder);
+}
+
+#[tokio::test]
+async fn returned_keepalive_failure_closes_with_keepalive_reason() {
+    assert_invalidated_session_close(
+        SessionPoolLease::invalidate_keepalive,
+        true,
+        "keepalive_failed",
+        "bad_session",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn returned_broken_session_closes_with_bad_session_reason() {
+    assert_invalidated_session_close(
+        SessionPoolLease::invalidate,
+        true,
+        "bad_session",
+        "keepalive_failed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn abnormal_drop_preserves_keepalive_failure_reason() {
+    assert_invalidated_session_close(
+        SessionPoolLease::invalidate_keepalive,
+        false,
+        "keepalive_failed",
+        "bad_session",
+    )
+    .await;
 }
 
 #[tokio::test]

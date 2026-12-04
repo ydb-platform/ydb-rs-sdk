@@ -212,10 +212,26 @@ enum AttachStreamOutcome {
     NodeShutdown,
 }
 
-/// Drives the AttachSession stream through a selected lifecycle outcome.
+/// Drives the AttachSession stream through a selected lifecycle outcome and
+/// holds ExecuteQuery until the test explicitly releases it.
 struct AttachStreamHandler {
     replies: FromHandlerToService,
     outcome: AttachStreamOutcome,
+    execute_requests: tokio::sync::mpsc::UnboundedSender<u64>,
+}
+
+impl AttachStreamHandler {
+    fn new(outcome: AttachStreamOutcome) -> (Self, tokio::sync::mpsc::UnboundedReceiver<u64>) {
+        let (execute_requests, execute_request_rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                replies: tokio::sync::mpsc::unbounded_channel().0,
+                outcome,
+                execute_requests,
+            },
+            execute_request_rx,
+        )
+    }
 }
 
 impl Handler for AttachStreamHandler {
@@ -279,15 +295,9 @@ impl Handler for AttachStreamHandler {
                 None
             }
             Incoming::Query(QueryIncoming::ExecuteQuery(_, stream_id)) => {
-                self.replies
-                    .send(Reply::Query(QueryReply::ExecuteQuery {
-                        stream_id,
-                        part: success_part(Some(QUERY_TX_ID)),
-                    }))
-                    .expect("mock response channel must remain open");
-                self.replies
-                    .send(Reply::Query(QueryReply::ExecuteQueryClose { stream_id }))
-                    .expect("mock response channel must remain open");
+                self.execute_requests
+                    .send(stream_id)
+                    .expect("ExecuteQuery request receiver must remain open");
                 None
             }
             other => Some(other),
@@ -295,32 +305,67 @@ impl Handler for AttachStreamHandler {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 #[tracing_test::traced_test]
 async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
-    for (outcome, reason) in [
-        (AttachStreamOutcome::Close, "stream_closed"),
-        (AttachStreamOutcome::Fail, "error"),
-        (AttachStreamOutcome::SessionShutdown, "session_shutdown"),
-        (AttachStreamOutcome::NodeShutdown, "node_shutdown"),
+    for (outcome, stream_reason, close_reason) in [
+        (AttachStreamOutcome::Close, "stream_closed", "bad_session"),
+        (AttachStreamOutcome::Fail, "error", "keepalive_failed"),
+        (
+            AttachStreamOutcome::SessionShutdown,
+            "session_shutdown",
+            "bad_session",
+        ),
+        (
+            AttachStreamOutcome::NodeShutdown,
+            "node_shutdown",
+            "bad_session",
+        ),
     ] {
         let (registry, recorder) = test_recorder();
-        let handler = AttachStreamHandler {
-            replies: tokio::sync::mpsc::unbounded_channel().0,
-            outcome,
-        };
-        let (server, _reply_tx) = MockServer::start(handler).await;
+        let (handler, mut execute_request_rx) = AttachStreamHandler::new(outcome);
+        let (server, reply_tx) = MockServer::start(handler).await;
         let client = make_client(&server, recorder).await?;
+        let operation = tokio::spawn(async move { tx_upsert(&client, 1).await });
 
-        tx_upsert(&client, 1).await?;
+        let stream_id = tokio::time::timeout(WAIT_TIMEOUT, execute_request_rx.recv())
+            .await
+            .expect("ExecuteQuery must reach the mock before the deadline")
+            .expect("ExecuteQuery request channel must remain open");
 
-        // The listener task observes the terminal stream event asynchronously.
+        // Keep the lease inside ExecuteQuery until the listener records the terminal
+        // event. On this current-thread runtime the listener then updates health without
+        // an intervening await, so the lease cannot be returned before that update.
         wait_for(|| {
             counter_value_with_label(
                 &registry,
                 "ydb_session_pool_attach_stream_closed_total",
                 "reason",
-                reason,
+                stream_reason,
+            ) >= 1
+        })
+        .await;
+        reply_tx
+            .send(Reply::Query(QueryReply::ExecuteQuery {
+                stream_id,
+                part: success_part(Some(QUERY_TX_ID)),
+            }))
+            .expect("mock response channel must remain open");
+        reply_tx
+            .send(Reply::Query(QueryReply::ExecuteQueryClose { stream_id }))
+            .expect("mock response channel must remain open");
+        tokio::time::timeout(WAIT_TIMEOUT, operation)
+            .await
+            .expect("operation must finish before the deadline")
+            .expect("operation task must not panic")
+            .expect("operation must succeed");
+
+        wait_for(|| {
+            counter_value_with_label(
+                &registry,
+                "ydb_session_pool_sessions_closed_total",
+                "reason",
+                close_reason,
             ) >= 1
         })
         .await;
@@ -333,10 +378,8 @@ async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
 #[tracing_test::traced_test]
 async fn attach_failure_before_active_emits_no_session_lifecycle_metrics() -> YdbResult<()> {
     let (registry, recorder) = test_recorder();
-    let handler = AttachStreamHandler {
-        replies: tokio::sync::mpsc::unbounded_channel().0,
-        outcome: AttachStreamOutcome::CloseBeforeActive,
-    };
+    let (handler, _execute_request_rx) =
+        AttachStreamHandler::new(AttachStreamOutcome::CloseBeforeActive);
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 

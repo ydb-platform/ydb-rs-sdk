@@ -5,7 +5,7 @@
 //! dropping any owning state submits DeleteSession cleanup.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -101,7 +101,7 @@ pub(super) enum SessionCloseCause {
 }
 
 impl SessionCloseCause {
-    /// Storage discriminants for the atomic close-cause cell in [`SessionHealth`];
+    /// Storage discriminants for the atomic `state` cell in [`SessionHealth`];
     /// named so readers and writers never rely on raw numeric literals.
     const STORED_HEALTHY: u8 = Self::Healthy as u8;
     const STORED_BROKEN: u8 = Self::Broken as u8;
@@ -109,11 +109,19 @@ impl SessionCloseCause {
 
     fn from_stored(value: u8) -> Self {
         match value {
-            Self::STORED_BROKEN => Self::Broken,
+            Self::STORED_HEALTHY => Self::Healthy,
             Self::STORED_KEEPALIVE_FAILED => Self::KeepaliveFailed,
-            _ => Self::Healthy,
+            _ => Self::Broken,
         }
     }
+}
+
+/// Terminal states accepted by [`SessionHealth::transition_from_healthy`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum TerminalCloseCause {
+    Broken = SessionCloseCause::STORED_BROKEN,
+    KeepaliveFailed = SessionCloseCause::STORED_KEEPALIVE_FAILED,
 }
 
 impl AttachedSession {
@@ -255,52 +263,44 @@ struct SessionIdentity {
     node_uri: Uri,
 }
 
-/// One-way health signal shared with the AttachSession listener.
+/// One-way health and close-cause state shared with the AttachSession listener.
 ///
-/// No other data is published through this flag, so relaxed ordering is sufficient.
+/// The first terminal transition wins. A single atomic cell prevents readers from observing
+/// unhealthy state before its close cause. No other data is published through this state, so
+/// relaxed ordering is sufficient.
 struct SessionHealth {
-    healthy: AtomicBool,
-    /// Close cause recorded with the first break; the attach stream listener records
-    /// keep-alive failures so the close metric can attribute them.
-    close_cause: AtomicU8,
+    state: AtomicU8,
 }
 
 impl SessionHealth {
     fn new() -> Self {
         Self {
-            healthy: AtomicBool::new(true),
-            close_cause: AtomicU8::new(SessionCloseCause::STORED_HEALTHY),
+            state: AtomicU8::new(SessionCloseCause::STORED_HEALTHY),
         }
     }
 
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) == SessionCloseCause::STORED_HEALTHY
     }
 
     fn close_cause(&self) -> SessionCloseCause {
-        let cause = SessionCloseCause::from_stored(self.close_cause.load(Ordering::Relaxed));
-        match cause {
-            SessionCloseCause::Healthy if !self.is_healthy() => SessionCloseCause::Broken,
-            cause => cause,
-        }
+        SessionCloseCause::from_stored(self.state.load(Ordering::Relaxed))
     }
 
     fn mark_broken(&self) {
-        self.healthy.store(false, Ordering::Relaxed);
-        // First cause wins: a later generic break must not overwrite a recorded
-        // keep-alive failure, and a failed CAS only means a cause is already set.
-        let _ = self.close_cause.compare_exchange(
-            SessionCloseCause::STORED_HEALTHY,
-            SessionCloseCause::STORED_BROKEN,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        self.transition_from_healthy(TerminalCloseCause::Broken);
     }
 
     fn mark_keepalive_failed(&self) {
-        self.healthy.store(false, Ordering::Relaxed);
-        self.close_cause.store(
-            SessionCloseCause::STORED_KEEPALIVE_FAILED,
+        self.transition_from_healthy(TerminalCloseCause::KeepaliveFailed);
+    }
+
+    fn transition_from_healthy(&self, cause: TerminalCloseCause) {
+        // A failed CAS only means another terminal transition already recorded its cause.
+        let _ = self.state.compare_exchange(
+            SessionCloseCause::STORED_HEALTHY,
+            cause as u8,
+            Ordering::Relaxed,
             Ordering::Relaxed,
         );
     }
@@ -423,11 +423,13 @@ async fn listen_attach_stream(
     };
 
     observer.attach_stream_closed(reason);
+    // Preserve transport failures for the later close metric; every other terminal
+    // stream outcome makes the session generically broken.
     if reason == SessionPoolAttachStreamCloseReason::Error {
-        // Preserve the transport failure for the later abnormal-close metric.
         health.mark_keepalive_failed();
+    } else {
+        health.mark_broken();
     }
-    health.mark_broken();
     if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
         observer.node_shutdown(&identity.node_uri);
     }
@@ -451,6 +453,101 @@ mod tests {
             GrpcOptions::default(),
             Arc::new(DefaultMetricsRecorder::new()),
         )
+    }
+
+    #[test]
+    fn broken_then_keepalive_failure_preserves_broken() {
+        let health = SessionHealth::new();
+
+        health.mark_broken();
+        health.mark_keepalive_failed();
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::Broken);
+    }
+
+    #[test]
+    fn keepalive_failure_then_broken_preserves_keepalive_failure() {
+        let health = SessionHealth::new();
+
+        health.mark_keepalive_failed();
+        health.mark_broken();
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::KeepaliveFailed);
+    }
+
+    #[test]
+    fn unknown_stored_state_is_broken() {
+        let health = SessionHealth::new();
+        health.state.store(u8::MAX, Ordering::Relaxed);
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::Broken);
+    }
+
+    #[test]
+    fn session_health_uses_single_atomic_cell() {
+        assert_eq!(
+            std::mem::size_of::<SessionHealth>(),
+            std::mem::size_of::<AtomicU8>(),
+            "health and its close cause must share one atomic cell"
+        );
+    }
+
+    #[test]
+    fn concurrent_keepalive_failure_never_exposes_broken() {
+        const ITERATIONS: usize = 10_000;
+        const THREADS: usize = 2;
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let healths: Vec<_> = (0..ITERATIONS).map(|_| SessionHealth::new()).collect();
+        let start = std::sync::Barrier::new(THREADS);
+        let finish = std::sync::Barrier::new(THREADS);
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        let (mismatch, timeout) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for health in &healths {
+                    start.wait();
+                    health.mark_keepalive_failed();
+                    finish.wait();
+                }
+            });
+            let reader = scope.spawn(|| {
+                let mut mismatch = None;
+                let mut timeout = None;
+                for (index, health) in healths.iter().enumerate() {
+                    start.wait();
+                    let terminal = loop {
+                        if !health.is_healthy() {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    if terminal {
+                        let cause = health.close_cause();
+                        if cause != SessionCloseCause::KeepaliveFailed && mismatch.is_none() {
+                            mismatch = Some((index, cause));
+                        }
+                    } else if timeout.is_none() {
+                        timeout = Some(index);
+                    }
+                    finish.wait();
+                }
+                (mismatch, timeout)
+            });
+            writer.join().expect("keepalive writer must finish");
+            reader.join().expect("close-cause reader must finish")
+        });
+
+        assert_eq!(
+            mismatch, None,
+            "a terminal keepalive failure must expose its actual cause"
+        );
+        assert_eq!(timeout, None, "close-cause reader timed out");
     }
 
     #[tokio::test]
