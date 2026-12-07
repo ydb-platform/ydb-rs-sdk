@@ -52,11 +52,13 @@ reconnect drivers carry
 burst driver uses `driver_name="metrics-example-burst"` and the same `app`
 label. The example opts into `MetricsDetail::Endpoints` to demonstrate
 per-endpoint gRPC series. SDK clients use aggregated `MetricsDetail::Basic`
-series without an `endpoint` label by default. Endpoint detail retains at most
-64 distinct addresses per client by default (`with_metrics_max_endpoints`
-overrides this); further addresses share `endpoint="__other__"` without being
-retained in SDK caches or the interner. The limit does not remove series
-already retained by an external backend.
+series without an `endpoint` label by default. Endpoint detail preserves every
+original address without a cap or overflow bucket. The connection pool owns
+each endpoint `Arc`; issued channels, calls, and streams retain it. After a
+successful discovery update removes a node, the SDK deletes its pool entry and
+six dynamic-cache partitions. Active operations finish through detached
+handles, releasing the last SDK reference when they complete. An external
+backend may retain the already registered series.
 
 Duration histograms are exported with custom buckets
 (`PrometheusBuilder::set_buckets_for_metric`): all SDK durations are recorded

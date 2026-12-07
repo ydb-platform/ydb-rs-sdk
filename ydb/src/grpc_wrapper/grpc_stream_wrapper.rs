@@ -6,30 +6,32 @@ use futures_util::Stream;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::client_metrics::{MetricsRecorder, StreamDirection};
+use crate::client_metrics::{GrpcEndpointMetrics, StreamDirection};
 use crate::grpc_wrapper::metrics_interceptor::parse_grpc_path;
 use crate::grpc_wrapper::raw_errors::{RawError, RawResult};
 
-/// Unbound stream-message metrics context: the recorder plus the endpoint of the
-/// node the stream is attached to. Stamped into raw clients by the connection
-/// manager; bound to concrete `service`/`method` labels at stream creation.
+/// Unbound stream-message metrics context for one pool entry. Stamped into raw
+/// clients by the connection manager; bound to concrete `service`/`method`
+/// labels at stream creation.
 #[derive(Clone)]
 pub(crate) struct GrpcStreamMetrics {
-    recorder: Arc<dyn MetricsRecorder>,
-    endpoint: Arc<str>,
+    metrics: Arc<dyn GrpcEndpointMetrics>,
+    _endpoint: Arc<str>,
 }
 
 impl GrpcStreamMetrics {
-    pub(crate) fn new(recorder: Arc<dyn MetricsRecorder>, endpoint: Arc<str>) -> Self {
-        Self { recorder, endpoint }
+    pub(crate) fn new(metrics: Arc<dyn GrpcEndpointMetrics>, endpoint: Arc<str>) -> Self {
+        Self {
+            metrics,
+            _endpoint: endpoint,
+        }
     }
 
     /// Bind the context to the same canonical gRPC path used by request metrics.
     pub(crate) fn bind(&self, path: &str) -> GrpcStreamMetricsBound {
         let (service, method) = parse_grpc_path(path);
         GrpcStreamMetricsBound {
-            recorder: Arc::clone(&self.recorder),
-            endpoint: Arc::clone(&self.endpoint),
+            metrics: Arc::clone(&self.metrics),
             service,
             method,
         }
@@ -39,16 +41,15 @@ impl GrpcStreamMetrics {
 /// Stream-message metrics bound to one endpoint and one streaming RPC.
 #[derive(Clone)]
 pub(crate) struct GrpcStreamMetricsBound {
-    recorder: Arc<dyn MetricsRecorder>,
-    endpoint: Arc<str>,
+    metrics: Arc<dyn GrpcEndpointMetrics>,
     service: Arc<str>,
     method: Arc<str>,
 }
 
 impl GrpcStreamMetricsBound {
     fn message(&self, direction: StreamDirection) {
-        self.recorder
-            .grpc_stream_message(&self.endpoint, &self.service, &self.method, direction);
+        self.metrics
+            .grpc_stream_message(&self.service, &self.method, direction);
     }
 }
 
@@ -167,12 +168,14 @@ impl<RequestT, ResponseT> AsyncGrpcStreamWrapper<RequestT, ResponseT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_metrics::MetricsRecorder;
     use crate::client_metrics::test_recorder::TestRecorder;
     use ydb_grpc::ydb_proto::topic::stream_write_message;
 
     fn metrics_with_recorder() -> (GrpcStreamMetrics, Arc<TestRecorder>) {
         let recorder = Arc::new(TestRecorder::new());
-        let metrics = GrpcStreamMetrics::new(recorder.clone(), Arc::from("host:2135"));
+        let endpoint = Arc::from("host:2135");
+        let metrics = GrpcStreamMetrics::new(recorder.grpc_endpoint(&endpoint), endpoint);
         (metrics, recorder)
     }
 

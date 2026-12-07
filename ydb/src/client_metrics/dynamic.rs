@@ -1,21 +1,19 @@
 //! Per-recorder handle caches for dynamic metric series.
 //!
-//! Series whose label values are runtime strings (gRPC transport metrics)
-//! cannot pre-register handles at construction time. Their label strings are
-//! interned to `usize` ids ([`super::interning`]) and handles are cached per
-//! series key: the hot path is a read lock plus a lookup, with no allocation
-//! and no `metrics::Key` construction. Handles are built — and registered into
-//! the backend, with the recorder's static labels prepended — only on the
-//! first emission of each distinct label combination.
+//! Handles are registered only on the first emission of each distinct label
+//! combination. Endpoint caches use the original address as a per-recorder
+//! `Arc<str>` key: lookup borrows a `&str`, while allocation happens only on
+//! insertion. Basic detail uses a separate aggregated map and never retains an
+//! endpoint address.
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use crate::grpc_wrapper::metrics_interceptor::GrpcCode;
 
 use super::backend::{CounterHandle, GaugeHandle, HistogramHandle};
-use super::endpoints::EndpointKey;
+use super::endpoints::MetricsDetail;
 use super::interning;
 
 /// Cache key component for the `grpc_code` label: the closed gRPC status set
@@ -50,33 +48,52 @@ impl GrpcCodeKey {
     }
 }
 
-// One key type per series, exactly mirroring its label set. Series with
-// different label sets must not share a key: `ydb_grpc_request_duration_seconds`
-// has no `grpc_code` label, and a shared four-part key would re-record each
-// observation through both handles.
-pub(crate) type GrpcRequestsKey = (EndpointKey, usize, usize, GrpcCodeKey);
-pub(crate) type GrpcRequestDurationKey = (EndpointKey, usize, usize);
-pub(crate) type GrpcErrorsKey = (EndpointKey, GrpcCodeKey);
-pub(crate) type GrpcStreamMessagesKey = (EndpointKey, usize, usize, usize);
-pub(crate) type GrpcConnectionsKey = (EndpointKey, usize);
-pub(crate) type GrpcConnectionEstablishKey = (EndpointKey, bool);
+// One key type per series, exactly mirroring its label set apart from the
+// endpoint, which is the outer key of EndpointCache. Series with different
+// label sets must not share a key: `ydb_grpc_request_duration_seconds` has no
+// `grpc_code` label.
+pub(crate) type GrpcRequestsKey = (usize, usize, GrpcCodeKey);
+pub(crate) type GrpcRequestDurationKey = (usize, usize);
+pub(crate) type GrpcErrorsKey = GrpcCodeKey;
+pub(crate) type GrpcStreamMessagesKey = (usize, usize, usize);
+pub(crate) type GrpcConnectionsKey = usize;
+pub(crate) type GrpcConnectionEstablishKey = bool;
 pub(crate) type QueryErrorsKey = (usize, usize);
 pub(crate) type QueryTransactionRetriesKey = usize;
 pub(crate) type QueryNamedOperationsKey = (usize, usize);
 pub(crate) type QueryNamedErrorsKey = (usize, usize);
+
+/// Handles for one gRPC metric family, partitioned by endpoint only in
+/// [`MetricsDetail::Endpoints`] mode.
+pub(crate) type EndpointPartition<K, H> = Arc<RwLock<HashMap<K, H>>>;
+
+pub(crate) struct EndpointCache<K, H> {
+    aggregated: HashMap<K, H>,
+    endpoints: HashMap<Arc<str>, EndpointPartition<K, H>>,
+}
+
+impl<K, H> Default for EndpointCache<K, H> {
+    fn default() -> Self {
+        Self {
+            aggregated: HashMap::new(),
+            endpoints: HashMap::new(),
+        }
+    }
+}
 
 /// Handle caches for the dynamic series (runtime string labels), stored inside
 /// [`MetricsNames`](super::names::MetricsNames) (so handles stay bound to its
 /// recorder's backend).
 #[derive(Default)]
 pub(crate) struct DynamicCaches {
-    pub(crate) grpc_requests: RwLock<HashMap<GrpcRequestsKey, CounterHandle>>,
-    pub(crate) grpc_request_duration: RwLock<HashMap<GrpcRequestDurationKey, HistogramHandle>>,
-    pub(crate) grpc_errors: RwLock<HashMap<GrpcErrorsKey, CounterHandle>>,
-    pub(crate) grpc_stream_messages: RwLock<HashMap<GrpcStreamMessagesKey, CounterHandle>>,
-    pub(crate) grpc_connections: RwLock<HashMap<GrpcConnectionsKey, GaugeHandle>>,
+    pub(crate) grpc_requests: RwLock<EndpointCache<GrpcRequestsKey, CounterHandle>>,
+    pub(crate) grpc_request_duration:
+        RwLock<EndpointCache<GrpcRequestDurationKey, HistogramHandle>>,
+    pub(crate) grpc_errors: RwLock<EndpointCache<GrpcErrorsKey, CounterHandle>>,
+    pub(crate) grpc_stream_messages: RwLock<EndpointCache<GrpcStreamMessagesKey, CounterHandle>>,
+    pub(crate) grpc_connections: RwLock<EndpointCache<GrpcConnectionsKey, GaugeHandle>>,
     pub(crate) grpc_connection_establish:
-        RwLock<HashMap<GrpcConnectionEstablishKey, HistogramHandle>>,
+        RwLock<EndpointCache<GrpcConnectionEstablishKey, HistogramHandle>>,
     /// `ydb_query_errors_total` keyed by (operation index, interned status code).
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
     /// `ydb_query_transaction_retries_total` keyed by interned status code.
@@ -120,6 +137,98 @@ where
     let handle = build();
     map.insert(key, handle.clone());
     handle
+}
+
+/// Return the shared handle partition for an endpoint. Active operations keep
+/// this `Arc` after discovery removes the partition from the recorder's index.
+pub(crate) fn endpoint_partition<K, H>(
+    cache: &RwLock<EndpointCache<K, H>>,
+    endpoint: &Arc<str>,
+) -> EndpointPartition<K, H> {
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .endpoints
+        .get(endpoint.as_ref())
+    {
+        return Arc::clone(hit);
+    }
+
+    Arc::clone(
+        cache
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .endpoints
+            .entry(Arc::clone(endpoint))
+            .or_default(),
+    )
+}
+
+/// Endpoint-aware handle lookup with borrowed `&str` reads and allocation only
+/// when a new endpoint is inserted.
+pub(crate) fn cached_endpoint<K, H>(
+    cache: &RwLock<EndpointCache<K, H>>,
+    detail: MetricsDetail,
+    endpoint: &Arc<str>,
+    key: K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Copy + Eq + Hash,
+    H: Clone,
+{
+    if detail == MetricsDetail::Endpoints {
+        let partition = endpoint_partition(cache, endpoint);
+        return cached(&partition, key, build);
+    }
+
+    {
+        let cache = cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hit) = cache.aggregated.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    let mut cache = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hit) = cache.aggregated.get(&key) {
+        return hit.clone();
+    }
+    let handle = build();
+    cache.aggregated.insert(key, handle.clone());
+    handle
+}
+
+/// Use a previously bound partition when present, or the recorder's current
+/// shared partition otherwise. A detached partition never re-enters the index.
+pub(crate) fn cached_with_partition<K, H>(
+    cache: &RwLock<EndpointCache<K, H>>,
+    partition: Option<&EndpointPartition<K, H>>,
+    detail: MetricsDetail,
+    endpoint: &Arc<str>,
+    key: K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Copy + Eq + Hash,
+    H: Clone,
+{
+    match partition {
+        Some(partition) => cached(partition, key, build),
+        None => cached_endpoint(cache, detail, endpoint, key, build),
+    }
+}
+
+/// Remove only endpoint-partitioned handles; aggregated Basic handles remain.
+pub(crate) fn remove_endpoint<K, H>(cache: &RwLock<EndpointCache<K, H>>, endpoint: &str) {
+    cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .endpoints
+        .remove(endpoint);
 }
 
 #[cfg(test)]

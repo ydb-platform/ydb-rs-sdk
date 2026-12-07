@@ -12,9 +12,9 @@ use std::sync::{Arc, OnceLock, RwLock};
 /// Interned string table shared by all [`DefaultMetricsRecorder`] instances.
 ///
 /// Lock order: `map` is always acquired before `values` when both are needed,
-/// so the two locks cannot deadlock. Entries are never removed. Endpoint
-/// admission is bounded per recorder before interning; gRPC services and
-/// methods are finite for the YDB API.
+/// so the two locks cannot deadlock. Entries are never removed. The table holds
+/// gRPC service, method, fallback status, and query-name label values. Endpoint
+/// strings are owned by connection pool entries instead and are never interned.
 struct Interner {
     map: RwLock<HashMap<Box<str>, usize>>,
     values: RwLock<Vec<Arc<str>>>,
@@ -30,6 +30,7 @@ fn interner() -> &'static Interner {
 }
 
 /// Return the existing id for `value` without interning or allocating it.
+#[cfg(test)]
 pub(crate) fn lookup(value: &str) -> Option<usize> {
     interner()
         .map

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use super::MetricsRecorder;
 use super::backend::{
     Counter, CounterHandle, Gauge, Histogram, HistogramHandle, MetricDescription, MetricLabel,
     MetricsBackend, noop_counter, noop_histogram,
@@ -46,11 +47,27 @@ impl TestKey {
     }
 }
 
+pub(crate) struct RemoveGate {
+    entered: std::sync::Barrier,
+    release: std::sync::Barrier,
+}
+
+impl RemoveGate {
+    pub(crate) fn wait_entered(&self) {
+        self.entered.wait();
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.wait();
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     states: Mutex<HashMap<TestKey, Arc<Mutex<MetricState>>>>,
     /// Insertion order of keys, for label assertions on the latest series.
     order: Mutex<Vec<TestKey>>,
+    remove_gate: Mutex<Option<Arc<RemoveGate>>>,
 }
 
 impl Inner {
@@ -112,6 +129,38 @@ pub struct TestRecorder {
     noop: NoopHandles,
 }
 
+struct TestGrpcEndpointMetrics {
+    recorder: TestRecorder,
+    endpoint: Arc<str>,
+}
+
+impl crate::client_metrics::GrpcEndpointMetrics for TestGrpcEndpointMetrics {
+    fn grpc_connections_add(&self, state: crate::client_metrics::GrpcConnectionState, delta: f64) {
+        self.recorder
+            .grpc_connections_add(&self.endpoint, state, delta);
+    }
+
+    fn grpc_connection_establish(&self, ok: bool, duration: Duration) {
+        self.recorder
+            .grpc_connection_establish(&self.endpoint, ok, duration);
+    }
+
+    fn grpc_request(&self, service: &str, method: &str, grpc_code: &str, duration: Duration) {
+        self.recorder
+            .grpc_request(&self.endpoint, service, method, grpc_code, duration);
+    }
+
+    fn grpc_stream_message(
+        &self,
+        service: &str,
+        method: &str,
+        direction: crate::client_metrics::StreamDirection,
+    ) {
+        self.recorder
+            .grpc_stream_message(&self.endpoint, service, method, direction);
+    }
+}
+
 impl Default for TestRecorder {
     fn default() -> Self {
         Self {
@@ -127,6 +176,15 @@ impl Default for TestRecorder {
 impl TestRecorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn block_next_remove(&self) -> Arc<RemoveGate> {
+        let gate = Arc::new(RemoveGate {
+            entered: std::sync::Barrier::new(2),
+            release: std::sync::Barrier::new(2),
+        });
+        *self.inner.remove_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
     }
 
     fn state_for(&self, key: &TestKey) -> Arc<Mutex<MetricState>> {
@@ -330,6 +388,24 @@ impl MetricsBackend for TestRecorder {
 }
 
 impl crate::client_metrics::MetricsRecorder for TestRecorder {
+    fn grpc_endpoint(
+        &self,
+        endpoint: &Arc<str>,
+    ) -> Arc<dyn crate::client_metrics::GrpcEndpointMetrics> {
+        Arc::new(TestGrpcEndpointMetrics {
+            recorder: self.clone(),
+            endpoint: Arc::clone(endpoint),
+        })
+    }
+
+    fn grpc_remove_endpoint(&self, _endpoint: &Arc<str>) {
+        let gate = self.inner.remove_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.wait_entered();
+            gate.release();
+        }
+    }
+
     fn client_new_counter(&self) -> &CounterHandle {
         &self.noop.counter
     }
@@ -380,22 +456,22 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
 
     fn grpc_connections_add(
         &self,
-        endpoint: &str,
+        endpoint: &Arc<str>,
         state: crate::client_metrics::GrpcConnectionState,
         delta: f64,
     ) {
         self.change_gauge_key(
             "ydb_grpc_connections",
-            &[("endpoint", endpoint), ("state", state.as_label())],
+            &[("endpoint", endpoint.as_ref()), ("state", state.as_label())],
             delta,
         );
     }
 
-    fn grpc_connection_establish(&self, endpoint: &str, ok: bool, duration: Duration) {
+    fn grpc_connection_establish(&self, endpoint: &Arc<str>, ok: bool, duration: Duration) {
         self.record_observation(
             "ydb_grpc_connection_establish_seconds",
             &[
-                ("endpoint", endpoint),
+                ("endpoint", endpoint.as_ref()),
                 ("result", if ok { "ok" } else { "error" }),
             ],
             duration.as_secs_f64(),
@@ -404,7 +480,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
 
     fn grpc_request(
         &self,
-        endpoint: &str,
+        endpoint: &Arc<str>,
         service: &str,
         method: &str,
         grpc_code: &str,
@@ -413,7 +489,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         self.increment_counter_key(
             "ydb_grpc_requests_total",
             &[
-                ("endpoint", endpoint),
+                ("endpoint", endpoint.as_ref()),
                 ("service", service),
                 ("method", method),
                 ("grpc_code", grpc_code),
@@ -423,7 +499,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         self.record_observation(
             "ydb_grpc_request_duration_seconds",
             &[
-                ("endpoint", endpoint),
+                ("endpoint", endpoint.as_ref()),
                 ("service", service),
                 ("method", method),
             ],
@@ -432,7 +508,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         if grpc_code != "ok" {
             self.increment_counter_key(
                 "ydb_grpc_errors_total",
-                &[("endpoint", endpoint), ("grpc_code", grpc_code)],
+                &[("endpoint", endpoint.as_ref()), ("grpc_code", grpc_code)],
                 1,
             );
         }
@@ -440,7 +516,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
 
     fn grpc_stream_message(
         &self,
-        endpoint: &str,
+        endpoint: &Arc<str>,
         service: &str,
         method: &str,
         direction: crate::client_metrics::StreamDirection,
@@ -448,7 +524,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         self.increment_counter_key(
             "ydb_grpc_stream_messages_total",
             &[
-                ("endpoint", endpoint),
+                ("endpoint", endpoint.as_ref()),
                 ("service", service),
                 ("method", method),
                 ("direction", direction.as_label()),

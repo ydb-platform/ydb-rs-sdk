@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use crate::client_metrics::MetricsRecorder;
-use crate::connection_pool::{Connection, ConnectionPool, RacyRoundRobin, Simple, endpoint_label};
+use crate::connection_pool::{Connection, ConnectionPool, RacyRoundRobin, Simple};
 use crate::grpc_wrapper::grpc_limits::WithGrpcMaxMessageSize;
 use crate::grpc_wrapper::grpc_stream_wrapper::GrpcStreamMetrics;
-use crate::grpc_wrapper::metrics_interceptor::intern_endpoint;
 use crate::grpc_wrapper::raw_services::{GrpcServiceForDiscovery, Service};
 use crate::grpc_wrapper::runtime_interceptors::{InterceptedChannel, MultiInterceptor};
 use crate::load_balancer::{LoadBalancer, SharedLoadBalancer};
@@ -50,6 +49,10 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
         }
     }
 
+    pub(crate) fn weak_pool(&self) -> std::sync::Weak<ConnectionPool<ConnectionT>> {
+        Arc::downgrade(&self.connections_pool)
+    }
+
     #[instrument(name = "ydb.ConnectionManager.GetAuthService", skip_all, fields(db.system.name = "ydb", ydb.service.name = ?T::get_grpc_discovery_service()))]
     pub(crate) async fn get_auth_service<
         T: GrpcServiceForDiscovery + WithGrpcMaxMessageSize,
@@ -74,17 +77,18 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
         new: F,
         uri: &Uri,
     ) -> YdbResult<T> {
-        let channel = Box::pin(self.connections_pool.connection(uri)).await?;
+        let (channel, endpoint, metrics) =
+            Box::pin(self.connections_pool.connection_with_metrics(uri)).await?;
 
-        let endpoint = intern_endpoint(&endpoint_label(uri));
-        let intercepted_channel =
-            InterceptedChannel::new(channel, self.interceptor.clone(), endpoint.clone());
+        let intercepted_channel = InterceptedChannel::new(
+            channel,
+            self.interceptor.clone(),
+            Arc::clone(&endpoint),
+            Arc::clone(&metrics),
+        );
         let client = new(intercepted_channel)
             .with_grpc_max_message_size(self.opts.max_message_size)
-            .with_stream_metrics(GrpcStreamMetrics::new(
-                self.connections_pool.metrics(),
-                endpoint,
-            ));
+            .with_stream_metrics(GrpcStreamMetrics::new(metrics, endpoint));
         Ok(client)
     }
 

@@ -5,7 +5,8 @@ use crate::client_operation::OperationClient;
 use crate::client_query::QueryClient;
 use crate::client_scheme::client::SchemeClient;
 use crate::client_table::TableClient;
-use crate::discovery::Discovery;
+use crate::connection_pool::{ConnectionPool, Simple};
+use crate::discovery::{Discovery, DiscoveryState};
 use crate::errors::YdbResult;
 use crate::load_balancer::SharedLoadBalancer;
 use crate::session_pool::{SessionPool, default_session_pool_settings};
@@ -74,6 +75,12 @@ impl Client {
             metrics_recorder,
         };
         client.wait().await?;
+        // Dropping the JoinHandle detaches the cleanup task; its Weak pool
+        // reference and shutdown notification bound its lifetime.
+        drop(spawn_discovery_cleanup(
+            client.discovery.subscribe(),
+            client.connection_manager.weak_pool(),
+        ));
 
         Ok(client)
     }
@@ -208,6 +215,35 @@ impl Client {
     }
 }
 
+fn spawn_discovery_cleanup(
+    mut updates: futures_util::stream::BoxStream<'static, Arc<DiscoveryState>>,
+    pool: std::sync::Weak<ConnectionPool<Simple>>,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::StreamExt;
+
+    tokio::spawn(async move {
+        let Some(shutdown) = pool.upgrade().map(|pool| pool.shutdown_notifier()) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                update = updates.next() => {
+                    let Some(state) = update else {
+                        break;
+                    };
+                    let Some(pool) = pool.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = pool.remove_stale(&state.original_node_uris()) {
+                        tracing::warn!(%error, "failed to remove stale connection pool entries");
+                    }
+                }
+                () = shutdown.notified() => break,
+            }
+        }
+    })
+}
+
 const DEFAULT_OPERATION_TIMEOUT: Option<Duration> = None;
 
 #[derive(Copy, Clone, Debug)]
@@ -236,5 +272,130 @@ impl Default for TimeoutSettings {
         TimeoutSettings {
             operation_timeout: DEFAULT_OPERATION_TIMEOUT,
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_cleanup_tests {
+    use super::*;
+    use crate::GrpcOptions;
+    use crate::client_metrics::test_recorder::TestRecorder;
+    use crate::connection_pool::{ConnectionPool, Simple};
+    use crate::discovery::{DiscoveryState, NodeInfo};
+    use futures_util::StreamExt;
+    use http::Uri;
+    use std::sync::Arc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    fn uri(value: &str) -> Uri {
+        value.parse().expect("valid test URI")
+    }
+
+    fn state(nodes: &[Uri]) -> Arc<DiscoveryState> {
+        Arc::new(DiscoveryState::new(
+            std::time::Instant::now(),
+            nodes
+                .iter()
+                .cloned()
+                .map(|uri| NodeInfo::new(uri, String::new()))
+                .collect(),
+        ))
+    }
+
+    fn active(recorder: &TestRecorder) -> f64 {
+        recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active")
+    }
+
+    async fn wait_active(recorder: &TestRecorder, expected: f64) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while active(recorder) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("discovery cleanup must update active gauge before the deadline");
+    }
+
+    #[tokio::test]
+    async fn discovery_cleanup_removes_missing_pool_entries() -> YdbResult<()> {
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder.clone(),
+        ));
+        let first = uri("grpc://first:2135");
+        let second = uri("grpc://second:2135");
+        pool.connection_with_endpoint(&first).await?;
+        pool.connection_with_endpoint(&second).await?;
+        assert_eq!(active(&recorder), 2.0);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = spawn_discovery_cleanup(
+            UnboundedReceiverStream::new(rx).boxed(),
+            Arc::downgrade(&pool),
+        );
+
+        tx.send(state(&[first]))
+            .expect("cleanup task must be running");
+        wait_active(&recorder, 1.0).await;
+        drop(tx);
+        task.await.expect("cleanup task must finish");
+        drop(pool);
+        assert_eq!(active(&recorder), 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn original_node_uris_keep_pessimized_nodes() {
+        let first = uri("grpc://first:2135");
+        let second = uri("grpc://second:2135");
+        let mut state = DiscoveryState::new(
+            std::time::Instant::now(),
+            vec![
+                NodeInfo::new(first.clone(), String::new()),
+                NodeInfo::new(second.clone(), String::new()),
+            ],
+        );
+        state.pessimize(&second);
+
+        let discovered = state.original_node_uris();
+        assert!(discovered.contains(&first));
+        assert!(discovered.contains(&second));
+    }
+
+    #[tokio::test]
+    async fn empty_discovery_stream_does_not_remove_pool_entries() -> YdbResult<()> {
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder.clone(),
+        ));
+        pool.connection_with_endpoint(&uri("grpc://static:2135"))
+            .await?;
+        let task =
+            spawn_discovery_cleanup(futures_util::stream::empty().boxed(), Arc::downgrade(&pool));
+
+        task.await.expect("empty discovery stream must finish");
+        assert_eq!(active(&recorder), 1.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_task_does_not_keep_pool_alive() {
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder,
+        ));
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<DiscoveryState>>();
+        let task = spawn_discovery_cleanup(
+            UnboundedReceiverStream::new(rx).boxed(),
+            Arc::downgrade(&pool),
+        );
+
+        drop(pool);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cleanup task must stop after pool drop")
+            .expect("cleanup task must not panic");
     }
 }

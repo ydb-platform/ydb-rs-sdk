@@ -70,6 +70,15 @@ impl DiscoveryState {
         Some(&self.nodes)
     }
 
+    /// All nodes from the latest successful discovery, including pessimized
+    /// nodes that remain valid pool owners.
+    pub(crate) fn original_node_uris(&self) -> HashSet<Uri> {
+        self.original_nodes
+            .iter()
+            .map(|node| node.uri.clone())
+            .collect()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.nodes.len() == 0
     }

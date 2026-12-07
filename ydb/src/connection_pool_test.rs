@@ -351,3 +351,199 @@ mod metrics_tests {
         let _recorder = DefaultMetricsRecorder::new();
     }
 }
+
+#[cfg(test)]
+mod removed_entry_lifetime_tests {
+    use super::*;
+    use crate::GrpcOptions;
+    use crate::client_metrics::test_recorder::TestRecorder;
+    use crate::grpc_wrapper::metrics_interceptor::MetricsInterceptor;
+    use crate::grpc_wrapper::runtime_interceptors::{InterceptedChannel, MultiInterceptor};
+    use futures_util::stream;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tonic::transport::Server;
+    use ydb_grpc::ydb_proto::operations::Operation;
+    use ydb_grpc::ydb_proto::query::v1::query_service_client::QueryServiceClient;
+    use ydb_grpc::ydb_proto::query::v1::query_service_server::{QueryService, QueryServiceServer};
+    use ydb_grpc::ydb_proto::query::{
+        AttachSessionRequest, BeginTransactionRequest, BeginTransactionResponse,
+        CommitTransactionRequest, CommitTransactionResponse, CreateSessionRequest,
+        CreateSessionResponse, DeleteSessionRequest, DeleteSessionResponse, ExecuteQueryRequest,
+        ExecuteQueryResponsePart, ExecuteScriptRequest, FetchScriptResultsRequest,
+        FetchScriptResultsResponse, RollbackTransactionRequest, RollbackTransactionResponse,
+        SessionState,
+    };
+
+    type AttachStream = UnboundedReceiverStream<Result<SessionState, tonic::Status>>;
+    type AttachReceiver = mpsc::UnboundedReceiver<Result<SessionState, tonic::Status>>;
+    type ExecuteStream = UnboundedReceiverStream<Result<ExecuteQueryResponsePart, tonic::Status>>;
+
+    struct LiveQueryService {
+        attach_rx: Arc<tokio::sync::Mutex<Option<AttachReceiver>>>,
+    }
+
+    #[tonic::async_trait]
+    impl QueryService for LiveQueryService {
+        type AttachSessionStream = AttachStream;
+        type ExecuteQueryStream = ExecuteStream;
+
+        async fn create_session(
+            &self,
+            _request: tonic::Request<CreateSessionRequest>,
+        ) -> Result<tonic::Response<CreateSessionResponse>, tonic::Status> {
+            Ok(tonic::Response::new(CreateSessionResponse::default()))
+        }
+
+        async fn delete_session(
+            &self,
+            _request: tonic::Request<DeleteSessionRequest>,
+        ) -> Result<tonic::Response<DeleteSessionResponse>, tonic::Status> {
+            Ok(tonic::Response::new(DeleteSessionResponse::default()))
+        }
+
+        async fn attach_session(
+            &self,
+            _request: tonic::Request<AttachSessionRequest>,
+        ) -> Result<tonic::Response<Self::AttachSessionStream>, tonic::Status> {
+            let receiver = self
+                .attach_rx
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| tonic::Status::resource_exhausted("one test stream expected"))?;
+            Ok(tonic::Response::new(UnboundedReceiverStream::new(receiver)))
+        }
+
+        async fn begin_transaction(
+            &self,
+            _request: tonic::Request<BeginTransactionRequest>,
+        ) -> Result<tonic::Response<BeginTransactionResponse>, tonic::Status> {
+            Ok(tonic::Response::new(BeginTransactionResponse::default()))
+        }
+
+        async fn commit_transaction(
+            &self,
+            _request: tonic::Request<CommitTransactionRequest>,
+        ) -> Result<tonic::Response<CommitTransactionResponse>, tonic::Status> {
+            Ok(tonic::Response::new(CommitTransactionResponse::default()))
+        }
+
+        async fn rollback_transaction(
+            &self,
+            _request: tonic::Request<RollbackTransactionRequest>,
+        ) -> Result<tonic::Response<RollbackTransactionResponse>, tonic::Status> {
+            Ok(tonic::Response::new(RollbackTransactionResponse::default()))
+        }
+
+        async fn execute_query(
+            &self,
+            _request: tonic::Request<ExecuteQueryRequest>,
+        ) -> Result<tonic::Response<Self::ExecuteQueryStream>, tonic::Status> {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            drop(sender);
+            Ok(tonic::Response::new(UnboundedReceiverStream::new(receiver)))
+        }
+
+        async fn execute_script(
+            &self,
+            _request: tonic::Request<ExecuteScriptRequest>,
+        ) -> Result<tonic::Response<Operation>, tonic::Status> {
+            Ok(tonic::Response::new(Operation::default()))
+        }
+
+        async fn fetch_script_results(
+            &self,
+            _request: tonic::Request<FetchScriptResultsRequest>,
+        ) -> Result<tonic::Response<FetchScriptResultsResponse>, tonic::Status> {
+            Ok(tonic::Response::new(FetchScriptResultsResponse::default()))
+        }
+    }
+
+    struct LiveServer {
+        uri: Uri,
+        attach_tx: mpsc::UnboundedSender<Result<SessionState, tonic::Status>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl LiveServer {
+        async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test server must bind");
+            let address = listener.local_addr().expect("test server address");
+            let incoming = stream::unfold(listener, |listener| async {
+                Some((listener.accept().await.map(|(stream, _)| stream), listener))
+            });
+            let (attach_tx, attach_rx) = mpsc::unbounded_channel();
+            let service = LiveQueryService {
+                attach_rx: Arc::new(tokio::sync::Mutex::new(Some(attach_rx))),
+            };
+            let task = tokio::spawn(async move {
+                Server::builder()
+                    .add_service(QueryServiceServer::new(service))
+                    .serve_with_incoming(incoming)
+                    .await
+                    .expect("test gRPC server must run");
+            });
+            Self {
+                uri: format!("grpc://{address}")
+                    .parse()
+                    .expect("test server URI"),
+                attach_tx,
+                task,
+            }
+        }
+    }
+
+    impl Drop for LiveServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_entry_keeps_issued_channel_and_stream_working() -> YdbResult<()> {
+        let server = LiveServer::start().await;
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = ConnectionPool::<Simple>::new(GrpcOptions::default(), recorder.clone());
+        let (channel, endpoint, metrics) = pool.connection_with_metrics(&server.uri).await?;
+        let channel = InterceptedChannel::new(
+            channel,
+            MultiInterceptor::new().with_interceptor(MetricsInterceptor::new(recorder.clone())),
+            endpoint,
+            metrics,
+        );
+        let mut client = QueryServiceClient::new(channel);
+        client
+            .create_session(CreateSessionRequest::default())
+            .await?;
+        let mut attach = client
+            .attach_session(AttachSessionRequest::default())
+            .await?
+            .into_inner();
+
+        pool.remove_stale(&HashSet::new())?;
+        client
+            .create_session(CreateSessionRequest::default())
+            .await?;
+        server
+            .attach_tx
+            .send(Ok(SessionState::default()))
+            .expect("active attach stream must accept a server message");
+        assert!(attach.message().await?.is_some());
+        assert_eq!(
+            recorder.counter_value_with_label("ydb_grpc_requests_total", "method", "CreateSession"),
+            2,
+            "the issued channel must complete new RPCs after pool-entry removal"
+        );
+        assert_eq!(
+            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            0.0
+        );
+        Ok(())
+    }
+}

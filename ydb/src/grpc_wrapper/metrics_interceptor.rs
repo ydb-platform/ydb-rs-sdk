@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use crate::client_metrics::MetricsRecorder;
+use crate::client_metrics::{GrpcEndpointMetrics, MetricsRecorder};
 use crate::grpc_wrapper::runtime_interceptors::{
     ChannelResponse, EndpointLabel, GrpcInterceptor, InterceptorError, InterceptorRequest,
     InterceptorResult, RequestMetadata,
@@ -28,8 +28,8 @@ pub(crate) const COORDINATION_SESSION_PATH: &str =
 /// The guard travels from the channel future into the response body. Dropping
 /// either one before a terminal gRPC status records client-side cancellation.
 struct CallMeta {
-    recorder: Arc<dyn MetricsRecorder>,
-    endpoint: Arc<str>,
+    metrics: Arc<dyn GrpcEndpointMetrics>,
+    _endpoint: Arc<str>,
     service: Arc<str>,
     method: Arc<str>,
     start: Instant,
@@ -38,14 +38,14 @@ struct CallMeta {
 
 impl CallMeta {
     fn new(
-        recorder: Arc<dyn MetricsRecorder>,
+        metrics: Arc<dyn GrpcEndpointMetrics>,
         endpoint: Arc<str>,
         service: Arc<str>,
         method: Arc<str>,
     ) -> Self {
         Self {
-            recorder,
-            endpoint,
+            metrics,
+            _endpoint: endpoint,
             service,
             method,
             start: Instant::now(),
@@ -58,8 +58,7 @@ impl CallMeta {
             return;
         }
         self.completed = true;
-        self.recorder.grpc_request(
-            &self.endpoint,
+        self.metrics.grpc_request(
             &self.service,
             &self.method,
             code.as_label(),
@@ -127,22 +126,21 @@ impl GrpcInterceptor for MetricsInterceptor {
     fn on_call(
         &self,
         metadata: &mut RequestMetadata,
-        req: InterceptorRequest,
+        mut req: InterceptorRequest,
     ) -> InterceptorResult<InterceptorRequest> {
-        // The channel stamps the endpoint label into the request extensions;
-        // the URI itself is path-only in tonic (no authority to parse).
-        let endpoint = req
-            .extensions()
-            .get::<EndpointLabel>()
-            .map(|label| label.0.clone())
-            .unwrap_or_else(|| intern_endpoint(authority_label(req.uri())));
+        // Move the pool-owned endpoint and its bound handles into CallMeta. The
+        // URI itself is usually path-only in tonic, so the local Arc is only a
+        // non-pool fallback.
+        let (endpoint, metrics) = match req.extensions_mut().remove::<EndpointLabel>() {
+            Some(label) => (label.endpoint, label.metrics),
+            None => {
+                let endpoint = Arc::from(authority_label(req.uri()));
+                let metrics = self.recorder.grpc_endpoint(&endpoint);
+                (endpoint, metrics)
+            }
+        };
         let (service, method) = parse_grpc_path(req.uri().path());
-        *metadata = Some(Box::new(CallMeta::new(
-            Arc::clone(&self.recorder),
-            endpoint,
-            service,
-            method,
-        )));
+        *metadata = Some(Box::new(CallMeta::new(metrics, endpoint, service, method)));
         Ok(req)
     }
 
@@ -335,12 +333,6 @@ pub(crate) fn parse_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
     })
 }
 
-/// Interned endpoint label (authority), shared across calls.
-pub(crate) fn intern_endpoint(value: &str) -> Arc<str> {
-    static CACHE: InternCache<Arc<str>> = OnceLock::new();
-    intern_cached(&CACHE, value, || Arc::from(value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +434,33 @@ mod tests {
             .expect("response must pass through");
         consume_body(response).await;
         recorder
+    }
+
+    #[test]
+    fn on_call_moves_pool_endpoint_arc_out_of_request_extensions() {
+        let recorder = Arc::new(TestRecorder::new());
+        let endpoint: Arc<str> = Arc::from("pool-host:2135");
+        let metrics = recorder.grpc_endpoint(&endpoint);
+        let expected_metrics = Arc::clone(&metrics);
+        let interceptor = MetricsInterceptor::new(recorder);
+        let mut request = fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "fallback:2135");
+        request.extensions_mut().insert(EndpointLabel {
+            endpoint: Arc::clone(&endpoint),
+            metrics,
+        });
+        let mut metadata: RequestMetadata = None;
+
+        let request = interceptor
+            .on_call(&mut metadata, request)
+            .expect("on_call must pass the request through");
+
+        assert!(request.extensions().get::<EndpointLabel>().is_none());
+        let call = metadata
+            .as_ref()
+            .and_then(|meta| meta.downcast_ref::<CallMeta>())
+            .expect("metrics interceptor must store CallMeta");
+        assert!(Arc::ptr_eq(&endpoint, &call._endpoint));
+        assert!(Arc::ptr_eq(&expected_metrics, &call.metrics));
     }
 
     #[tokio::test]
@@ -875,14 +894,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_endpoint_interning_returns_one_canonical_arc() {
-        let endpoints = run_concurrent_interning(|| intern_endpoint("concurrent-host:2135"));
-        for endpoint in &endpoints[1..] {
-            assert!(Arc::ptr_eq(&endpoints[0], endpoint));
-        }
-    }
-
-    #[test]
     fn concurrent_path_interning_returns_one_canonical_arc_pair() {
         let paths = run_concurrent_interning(|| parse_grpc_path("/concurrent.Service/Execute"));
         for (service, method) in &paths[1..] {
@@ -901,9 +912,6 @@ mod tests {
         let (service2, method2) = parse_grpc_path("/ydb.api.v1.QueryService/ExecuteQuery");
         assert!(Arc::ptr_eq(&service, &service2));
         assert!(Arc::ptr_eq(&method, &method2));
-
-        let endpoint = intern_endpoint("host:2135");
-        assert!(Arc::ptr_eq(&endpoint, &intern_endpoint("host:2135")));
     }
 
     #[test]

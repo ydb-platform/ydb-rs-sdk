@@ -244,7 +244,6 @@ pub struct ClientBuilder {
     metrics_backend: Option<Arc<dyn MetricsBackend>>,
     metrics_labels: Vec<(String, String)>,
     metrics_detail: MetricsDetail,
-    metrics_max_endpoints: Option<usize>,
 }
 
 impl ClientBuilder {
@@ -289,10 +288,6 @@ impl ClientBuilder {
             self.metrics_backend.take(),
         )
         .with_metrics_detail(self.metrics_detail);
-        let metrics_backend = match self.metrics_max_endpoints.take() {
-            Some(max_endpoints) => metrics_backend.with_max_endpoints(max_endpoints),
-            None => metrics_backend,
-        };
         let metrics_backend: Arc<dyn MetricsRecorder> = Arc::new(metrics_backend);
         metrics_backend.client_new_counter().increment(1);
 
@@ -437,17 +432,6 @@ impl ClientBuilder {
         self
     }
 
-    /// Cap distinct `endpoint` label values per client (default 64).
-    ///
-    /// This setting applies only with [`MetricsDetail::Endpoints`]. New
-    /// endpoints beyond the cap share `endpoint="__other__"` and are not
-    /// retained in SDK caches or the string interner. The cap bounds SDK memory
-    /// and newly created series; a backend may retain series already created.
-    pub fn with_metrics_max_endpoints(mut self, max_endpoints: usize) -> Self {
-        self.metrics_max_endpoints = Some(max_endpoints);
-        self
-    }
-
     /// Add one static label attached to all SDK metrics.
     /// Labels accumulate across calls and are emitted in insertion order after
     /// the SDK-owned `driver_name` label. Values are fixed per client at
@@ -498,7 +482,6 @@ impl ClientBuilder {
             metrics_backend: None,
             metrics_labels: Vec::new(),
             metrics_detail: MetricsDetail::Basic,
-            metrics_max_endpoints: None,
         }
     }
 }

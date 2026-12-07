@@ -23,7 +23,6 @@ pub use endpoints::MetricsDetail;
 
 use backend::{CounterHandle, HistogramHandle};
 use dynamic::GrpcCodeKey;
-use endpoints::EndpointKey;
 use interning::{intern, resolve};
 use query_names::QueryNameRegistry;
 
@@ -362,11 +361,22 @@ impl SessionPoolGaugeSnapshot {
     }
 }
 
+/// gRPC handles bound to one pool entry. The context retains its endpoint
+/// partitions after discovery removes them from the recorder's shared index.
+pub(crate) trait GrpcEndpointMetrics: Send + Sync {
+    fn grpc_connections_add(&self, state: GrpcConnectionState, delta: f64);
+    fn grpc_connection_establish(&self, ok: bool, duration: Duration);
+    fn grpc_request(&self, service: &str, method: &str, grpc_code: &str, duration: Duration);
+    fn grpc_stream_message(&self, service: &str, method: &str, direction: StreamDirection);
+}
+
 /// Internal component-facing access to the SDK's individual metric handles.
 ///
 /// External backends implement [`MetricsBackend`]; component metric names and
 /// label enums remain crate-private.
 pub(crate) trait MetricsRecorder: Send + Sync {
+    fn grpc_endpoint(&self, endpoint: &Arc<str>) -> Arc<dyn GrpcEndpointMetrics>;
+
     fn client_new_counter(&self) -> &CounterHandle;
     fn client_new_table_client_counter(&self) -> &CounterHandle;
     fn client_new_query_client_counter(&self) -> &CounterHandle;
@@ -384,21 +394,25 @@ pub(crate) trait MetricsRecorder: Send + Sync {
     ///
     /// The gauge is emitted synchronously at pool entry creation; with lazy channels
     /// it reflects pool entries rather than live sockets.
-    fn grpc_connections_add(&self, _endpoint: &str, _state: GrpcConnectionState, _delta: f64) {}
+    #[cfg(test)]
+    fn grpc_connections_add(&self, _endpoint: &Arc<str>, _state: GrpcConnectionState, _delta: f64) {
+    }
 
     /// Record one connection establishment attempt (dial + TLS handshake) duration.
     ///
     /// With lazy channels this measures endpoint/channel assembly in the pool rather
     /// than the real first handshake.
-    fn grpc_connection_establish(&self, _endpoint: &str, _ok: bool, _duration: Duration) {}
+    #[cfg(test)]
+    fn grpc_connection_establish(&self, _endpoint: &Arc<str>, _ok: bool, _duration: Duration) {}
 
     /// Record a completed RPC: request counter, duration, and transport error view.
     ///
     /// `grpc_code` is the gRPC status code name; a non-`ok` code additionally counts
     /// as a transport error.
+    #[cfg(test)]
     fn grpc_request(
         &self,
-        _endpoint: &str,
+        _endpoint: &Arc<str>,
         _service: &str,
         _method: &str,
         _grpc_code: &str,
@@ -406,10 +420,15 @@ pub(crate) trait MetricsRecorder: Send + Sync {
     ) {
     }
 
+    /// Drop SDK-owned dynamic handles for an endpoint removed by discovery.
+    /// External backends may retain their already registered series.
+    fn grpc_remove_endpoint(&self, _endpoint: &Arc<str>) {}
+
     /// Count a gRPC stream message flowing in `direction`.
+    #[cfg(test)]
     fn grpc_stream_message(
         &self,
-        _endpoint: &str,
+        _endpoint: &Arc<str>,
         _service: &str,
         _method: &str,
         _direction: StreamDirection,
@@ -472,8 +491,26 @@ pub(crate) trait MetricsRecorder: Send + Sync {
 /// Handles are registered through the SDK [`MetricsBackend`]. With no explicit
 /// backend, the `metrics` feature (enabled by default) selects the ambient facade
 /// adapter; without that feature the default backend is a no-op.
+#[derive(Clone)]
 pub(crate) struct DefaultMetricsRecorder {
-    names: names::MetricsNames,
+    names: Arc<names::MetricsNames>,
+    endpoints: MetricsDetail,
+}
+
+struct GrpcEndpointPartitions {
+    requests: dynamic::EndpointPartition<dynamic::GrpcRequestsKey, CounterHandle>,
+    request_duration: dynamic::EndpointPartition<dynamic::GrpcRequestDurationKey, HistogramHandle>,
+    errors: dynamic::EndpointPartition<dynamic::GrpcErrorsKey, CounterHandle>,
+    stream_messages: dynamic::EndpointPartition<dynamic::GrpcStreamMessagesKey, CounterHandle>,
+    connections: dynamic::EndpointPartition<dynamic::GrpcConnectionsKey, backend::GaugeHandle>,
+    connection_establish:
+        dynamic::EndpointPartition<dynamic::GrpcConnectionEstablishKey, HistogramHandle>,
+}
+
+struct DefaultGrpcEndpointMetrics {
+    recorder: DefaultMetricsRecorder,
+    endpoint: Arc<str>,
+    partitions: Option<GrpcEndpointPartitions>,
 }
 
 impl DefaultMetricsRecorder {
@@ -506,29 +543,202 @@ impl DefaultMetricsRecorder {
         let base = names::base_labels(driver_name, extra_labels);
         let backend = backend.unwrap_or_else(default_backend);
         Self {
-            names: names::MetricsNames::new(base, backend),
+            names: Arc::new(names::MetricsNames::new(base, backend)),
+            endpoints: MetricsDetail::default(),
         }
     }
 
     pub(crate) fn with_metrics_detail(mut self, detail: MetricsDetail) -> Self {
-        self.names.endpoints.set_detail(detail);
+        self.endpoints = detail;
         self
     }
 
-    pub(crate) fn with_max_endpoints(mut self, max_endpoints: usize) -> Self {
-        self.names.endpoints.set_max_endpoints(max_endpoints);
-        self
-    }
-
-    fn grpc_labels(
-        &self,
-        endpoint: EndpointKey,
-        mut dynamic: Vec<MetricLabel>,
-    ) -> Vec<MetricLabel> {
-        if let Some(label) = endpoint.label() {
-            dynamic.insert(0, label);
+    fn grpc_labels(&self, endpoint: &Arc<str>, mut dynamic: Vec<MetricLabel>) -> Vec<MetricLabel> {
+        if self.endpoints == MetricsDetail::Endpoints {
+            dynamic.insert(0, MetricLabel::new("endpoint", endpoint.to_string()));
         }
         self.names.dynamic_labels(dynamic)
+    }
+
+    fn record_grpc_request(
+        &self,
+        endpoint: &Arc<str>,
+        service: &str,
+        method: &str,
+        grpc_code: &str,
+        duration: Duration,
+        partitions: Option<&GrpcEndpointPartitions>,
+    ) {
+        let service = intern(service);
+        let method = intern(method);
+        let code = GrpcCodeKey::from_label(grpc_code);
+
+        dynamic::cached_with_partition(
+            &self.names.dynamic.grpc_requests,
+            partitions.map(|partitions| &partitions.requests),
+            self.endpoints,
+            endpoint,
+            (service, method, code),
+            || {
+                let labels = self.grpc_labels(
+                    endpoint,
+                    vec![
+                        MetricLabel::new("service", resolve(service)),
+                        MetricLabel::new("method", resolve(method)),
+                        MetricLabel::new("grpc_code", code.label_value()),
+                    ],
+                );
+                self.names.counter(
+                    "ydb_grpc_requests_total",
+                    MetricUnit::Count,
+                    "ydb gRPC requests by status",
+                    &labels,
+                )
+            },
+        )
+        .increment(1);
+
+        // No `grpc_code` label in this series: it must not share a cache key
+        // with `ydb_grpc_requests_total`, or each observation would be recorded
+        // through both handles.
+        dynamic::cached_with_partition(
+            &self.names.dynamic.grpc_request_duration,
+            partitions.map(|partitions| &partitions.request_duration),
+            self.endpoints,
+            endpoint,
+            (service, method),
+            || {
+                let labels = self.grpc_labels(
+                    endpoint,
+                    vec![
+                        MetricLabel::new("service", resolve(service)),
+                        MetricLabel::new("method", resolve(method)),
+                    ],
+                );
+                self.names.histogram(
+                    "ydb_grpc_request_duration_seconds",
+                    MetricUnit::Seconds,
+                    "ydb gRPC request duration",
+                    &labels,
+                )
+            },
+        )
+        .record(duration.as_secs_f64());
+
+        if !code.is_ok() {
+            dynamic::cached_with_partition(
+                &self.names.dynamic.grpc_errors,
+                partitions.map(|partitions| &partitions.errors),
+                self.endpoints,
+                endpoint,
+                code,
+                || {
+                    let labels = self.grpc_labels(
+                        endpoint,
+                        vec![MetricLabel::new("grpc_code", code.label_value())],
+                    );
+                    self.names.counter(
+                        "ydb_grpc_errors_total",
+                        MetricUnit::Count,
+                        "ydb gRPC transport errors by status",
+                        &labels,
+                    )
+                },
+            )
+            .increment(1);
+        }
+    }
+
+    fn change_grpc_connections(
+        &self,
+        endpoint: &Arc<str>,
+        state: GrpcConnectionState,
+        delta: f64,
+        partitions: Option<&GrpcEndpointPartitions>,
+    ) {
+        dynamic::cached_with_partition(
+            &self.names.dynamic.grpc_connections,
+            partitions.map(|partitions| &partitions.connections),
+            self.endpoints,
+            endpoint,
+            state.index(),
+            || {
+                let labels =
+                    self.grpc_labels(endpoint, vec![MetricLabel::new("state", state.as_label())]);
+                self.names.gauge(
+                    "ydb_grpc_connections",
+                    MetricUnit::Count,
+                    "ydb gRPC connection pool entries by state",
+                    &labels,
+                )
+            },
+        )
+        .increment(delta);
+    }
+
+    fn record_grpc_connection_establish(
+        &self,
+        endpoint: &Arc<str>,
+        ok: bool,
+        duration: Duration,
+        partitions: Option<&GrpcEndpointPartitions>,
+    ) {
+        dynamic::cached_with_partition(
+            &self.names.dynamic.grpc_connection_establish,
+            partitions.map(|partitions| &partitions.connection_establish),
+            self.endpoints,
+            endpoint,
+            ok,
+            || {
+                let labels = self.grpc_labels(
+                    endpoint,
+                    vec![MetricLabel::new("result", if ok { "ok" } else { "error" })],
+                );
+                self.names.histogram(
+                    "ydb_grpc_connection_establish_seconds",
+                    MetricUnit::Seconds,
+                    "ydb gRPC connection establishment duration by result",
+                    &labels,
+                )
+            },
+        )
+        .record(duration.as_secs_f64());
+    }
+
+    fn record_grpc_stream_message(
+        &self,
+        endpoint: &Arc<str>,
+        service: &str,
+        method: &str,
+        direction: StreamDirection,
+        partitions: Option<&GrpcEndpointPartitions>,
+    ) {
+        let service = intern(service);
+        let method = intern(method);
+        dynamic::cached_with_partition(
+            &self.names.dynamic.grpc_stream_messages,
+            partitions.map(|partitions| &partitions.stream_messages),
+            self.endpoints,
+            endpoint,
+            (service, method, direction.index()),
+            || {
+                let labels = self.grpc_labels(
+                    endpoint,
+                    vec![
+                        MetricLabel::new("service", resolve(service)),
+                        MetricLabel::new("method", resolve(method)),
+                        MetricLabel::new("direction", direction.as_label()),
+                    ],
+                );
+                self.names.counter(
+                    "ydb_grpc_stream_messages_total",
+                    MetricUnit::Count,
+                    "ydb gRPC stream messages by direction",
+                    &labels,
+                )
+            },
+        )
+        .increment(1);
     }
 }
 
@@ -550,6 +760,35 @@ fn default_backend() -> Arc<dyn MetricsBackend> {
 }
 
 impl MetricsRecorder for DefaultMetricsRecorder {
+    fn grpc_endpoint(&self, endpoint: &Arc<str>) -> Arc<dyn GrpcEndpointMetrics> {
+        let partitions =
+            (self.endpoints == MetricsDetail::Endpoints).then(|| GrpcEndpointPartitions {
+                requests: dynamic::endpoint_partition(&self.names.dynamic.grpc_requests, endpoint),
+                request_duration: dynamic::endpoint_partition(
+                    &self.names.dynamic.grpc_request_duration,
+                    endpoint,
+                ),
+                errors: dynamic::endpoint_partition(&self.names.dynamic.grpc_errors, endpoint),
+                stream_messages: dynamic::endpoint_partition(
+                    &self.names.dynamic.grpc_stream_messages,
+                    endpoint,
+                ),
+                connections: dynamic::endpoint_partition(
+                    &self.names.dynamic.grpc_connections,
+                    endpoint,
+                ),
+                connection_establish: dynamic::endpoint_partition(
+                    &self.names.dynamic.grpc_connection_establish,
+                    endpoint,
+                ),
+            });
+        Arc::new(DefaultGrpcEndpointMetrics {
+            recorder: self.clone(),
+            endpoint: Arc::clone(endpoint),
+            partitions,
+        })
+    }
+
     fn client_new_counter(&self) -> &CounterHandle {
         &self.names.client_new_counter
     }
@@ -598,153 +837,46 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         &self.names.client_transaction_row_query_time_histogram
     }
 
-    fn grpc_connections_add(&self, endpoint: &str, state: GrpcConnectionState, delta: f64) {
-        let endpoint = self.names.endpoints.resolve(endpoint);
-        let handle = dynamic::cached(
-            &self.names.dynamic.grpc_connections,
-            (endpoint, state.index()),
-            || {
-                let labels =
-                    self.grpc_labels(endpoint, vec![MetricLabel::new("state", state.as_label())]);
-                self.names.gauge(
-                    "ydb_grpc_connections",
-                    MetricUnit::Count,
-                    "ydb gRPC connection pool entries by state",
-                    &labels,
-                )
-            },
-        );
-        handle.increment(delta);
+    #[cfg(test)]
+    fn grpc_connections_add(&self, endpoint: &Arc<str>, state: GrpcConnectionState, delta: f64) {
+        self.change_grpc_connections(endpoint, state, delta, None);
     }
 
-    fn grpc_connection_establish(&self, endpoint: &str, ok: bool, duration: Duration) {
-        let endpoint = self.names.endpoints.resolve(endpoint);
-        let handle = dynamic::cached(
-            &self.names.dynamic.grpc_connection_establish,
-            (endpoint, ok),
-            || {
-                let labels = self.grpc_labels(
-                    endpoint,
-                    vec![MetricLabel::new("result", if ok { "ok" } else { "error" })],
-                );
-                self.names.histogram(
-                    "ydb_grpc_connection_establish_seconds",
-                    MetricUnit::Seconds,
-                    "ydb gRPC connection establishment duration by result",
-                    &labels,
-                )
-            },
-        );
-        handle.record(duration.as_secs_f64());
+    #[cfg(test)]
+    fn grpc_connection_establish(&self, endpoint: &Arc<str>, ok: bool, duration: Duration) {
+        self.record_grpc_connection_establish(endpoint, ok, duration, None);
     }
 
+    fn grpc_remove_endpoint(&self, endpoint: &Arc<str>) {
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_requests, endpoint);
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_request_duration, endpoint);
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_errors, endpoint);
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_stream_messages, endpoint);
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_connections, endpoint);
+        dynamic::remove_endpoint(&self.names.dynamic.grpc_connection_establish, endpoint);
+    }
+
+    #[cfg(test)]
     fn grpc_request(
         &self,
-        endpoint: &str,
+        endpoint: &Arc<str>,
         service: &str,
         method: &str,
         grpc_code: &str,
         duration: Duration,
     ) {
-        let endpoint = self.names.endpoints.resolve(endpoint);
-        let service = intern(service);
-        let method = intern(method);
-        let code = GrpcCodeKey::from_label(grpc_code);
-
-        dynamic::cached(
-            &self.names.dynamic.grpc_requests,
-            (endpoint, service, method, code),
-            || {
-                let labels = self.grpc_labels(
-                    endpoint,
-                    vec![
-                        MetricLabel::new("service", resolve(service)),
-                        MetricLabel::new("method", resolve(method)),
-                        MetricLabel::new("grpc_code", code.label_value()),
-                    ],
-                );
-                self.names.counter(
-                    "ydb_grpc_requests_total",
-                    MetricUnit::Count,
-                    "ydb gRPC requests by status",
-                    &labels,
-                )
-            },
-        )
-        .increment(1);
-
-        // No `grpc_code` label in this series: it must not share a cache key
-        // with `ydb_grpc_requests_total`, or each observation would be recorded
-        // through both handles.
-        dynamic::cached(
-            &self.names.dynamic.grpc_request_duration,
-            (endpoint, service, method),
-            || {
-                let labels = self.grpc_labels(
-                    endpoint,
-                    vec![
-                        MetricLabel::new("service", resolve(service)),
-                        MetricLabel::new("method", resolve(method)),
-                    ],
-                );
-                self.names.histogram(
-                    "ydb_grpc_request_duration_seconds",
-                    MetricUnit::Seconds,
-                    "ydb gRPC request duration",
-                    &labels,
-                )
-            },
-        )
-        .record(duration.as_secs_f64());
-
-        if !code.is_ok() {
-            dynamic::cached(&self.names.dynamic.grpc_errors, (endpoint, code), || {
-                let labels = self.grpc_labels(
-                    endpoint,
-                    vec![MetricLabel::new("grpc_code", code.label_value())],
-                );
-                self.names.counter(
-                    "ydb_grpc_errors_total",
-                    MetricUnit::Count,
-                    "ydb gRPC transport errors by status",
-                    &labels,
-                )
-            })
-            .increment(1);
-        }
+        self.record_grpc_request(endpoint, service, method, grpc_code, duration, None);
     }
 
+    #[cfg(test)]
     fn grpc_stream_message(
         &self,
-        endpoint: &str,
+        endpoint: &Arc<str>,
         service: &str,
         method: &str,
         direction: StreamDirection,
     ) {
-        let endpoint = self.names.endpoints.resolve(endpoint);
-        let service = intern(service);
-        let method = intern(method);
-        dynamic::cached(
-            &self.names.dynamic.grpc_stream_messages,
-            (endpoint, service, method, direction.index()),
-            || {
-                let labels = self.grpc_labels(
-                    endpoint,
-                    vec![
-                        MetricLabel::new("service", resolve(service)),
-                        MetricLabel::new("method", resolve(method)),
-                        MetricLabel::new("direction", direction.as_label()),
-                    ],
-                );
-                self.names.counter(
-                    "ydb_grpc_stream_messages_total",
-                    MetricUnit::Count,
-                    "ydb gRPC stream messages by direction",
-                    &labels,
-                )
-            },
-        )
-        .increment(1);
+        self.record_grpc_stream_message(endpoint, service, method, direction, None);
     }
 
     fn session_pool_gauges(
@@ -944,11 +1076,56 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     }
 }
 
+impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
+    fn grpc_connections_add(&self, state: GrpcConnectionState, delta: f64) {
+        self.recorder.change_grpc_connections(
+            &self.endpoint,
+            state,
+            delta,
+            self.partitions.as_ref(),
+        );
+    }
+
+    fn grpc_connection_establish(&self, ok: bool, duration: Duration) {
+        self.recorder.record_grpc_connection_establish(
+            &self.endpoint,
+            ok,
+            duration,
+            self.partitions.as_ref(),
+        );
+    }
+
+    fn grpc_request(&self, service: &str, method: &str, grpc_code: &str, duration: Duration) {
+        self.recorder.record_grpc_request(
+            &self.endpoint,
+            service,
+            method,
+            grpc_code,
+            duration,
+            self.partitions.as_ref(),
+        );
+    }
+
+    fn grpc_stream_message(&self, service: &str, method: &str, direction: StreamDirection) {
+        self.recorder.record_grpc_stream_message(
+            &self.endpoint,
+            service,
+            method,
+            direction,
+            self.partitions.as_ref(),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn ep(value: &str) -> Arc<str> {
+        Arc::from(value)
+    }
 
     #[cfg(not(feature = "metrics"))]
     #[test]
@@ -1044,17 +1221,17 @@ mod tests {
         )
         .with_metrics_detail(MetricsDetail::Endpoints);
 
-        recorder.grpc_connections_add("host:2135", GrpcConnectionState::Active, 1.0);
-        recorder.grpc_connection_establish("host:2135", true, Duration::from_millis(1));
+        recorder.grpc_connections_add(&ep("host:2135"), GrpcConnectionState::Active, 1.0);
+        recorder.grpc_connection_establish(&ep("host:2135"), true, Duration::from_millis(1));
         recorder.grpc_request(
-            "host:2135",
+            &ep("host:2135"),
             "Ydb.Query.V1.QueryService",
             "ExecuteQuery",
             "ok",
             Duration::from_millis(1),
         );
         recorder.grpc_stream_message(
-            "host:2135",
+            &ep("host:2135"),
             "Ydb.Query.V1.QueryService",
             "ExecuteQuery",
             StreamDirection::Sent,
@@ -1246,13 +1423,13 @@ mod tests {
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
         recorder.grpc_request(
-            "ep:2135",
+            &ep("ep:2135"),
             "service",
             "method",
             "ok",
             Duration::from_millis(1),
         );
-        recorder.grpc_connection_establish("ep:2135", true, Duration::from_millis(1));
+        recorder.grpc_connection_establish(&ep("ep:2135"), true, Duration::from_millis(1));
         recorder.query_named_operation("named", true, Duration::from_millis(1));
         recorder.query_named_operation_result("named", 1, 1);
 
@@ -1293,23 +1470,23 @@ mod tests {
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
 
-        for endpoint in ["r3-basic-a:2135", "r3-basic-b:2135"] {
+        for endpoint in ["r3-basic-a:2135", "r3-basic-b:2135"].map(ep) {
             recorder.grpc_request(
-                endpoint,
+                &endpoint,
                 "ydb.api.v1.QueryService",
                 "ExecuteQuery",
                 "unavailable",
                 Duration::from_millis(2),
             );
             recorder.grpc_stream_message(
-                endpoint,
+                &endpoint,
                 "ydb.api.v1.QueryService",
                 "ExecuteQuery",
                 StreamDirection::Received,
             );
-            recorder.grpc_connections_add(endpoint, GrpcConnectionState::Active, 1.0);
-            recorder.grpc_connection_establish(endpoint, true, Duration::from_millis(2));
-            assert_eq!(interning::lookup(endpoint), None);
+            recorder.grpc_connections_add(&endpoint, GrpcConnectionState::Active, 1.0);
+            recorder.grpc_connection_establish(&endpoint, true, Duration::from_millis(2));
+            assert_eq!(interning::lookup(endpoint.as_ref()), None);
         }
 
         for name in [
@@ -1340,15 +1517,30 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_overflow_bounds_series_without_retaining_addresses() {
+    fn endpoint_detail_does_not_use_the_global_string_interner() {
+        let recorder = DefaultMetricsRecorder::noop().with_metrics_detail(MetricsDetail::Endpoints);
+        let endpoint = ep("r10e-not-globally-interned:2135");
+
+        recorder.grpc_request(
+            &endpoint,
+            "ydb.api.v1.QueryService",
+            "ExecuteQuery",
+            "ok",
+            Duration::from_millis(1),
+        );
+
+        assert_eq!(interning::lookup(endpoint.as_ref()), None);
+    }
+
+    #[test]
+    fn endpoint_detail_preserves_every_original_address() {
         let capture = Arc::new(CaptureRecorder::default());
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>)
-                .with_metrics_detail(MetricsDetail::Endpoints)
-                .with_max_endpoints(2);
+                .with_metrics_detail(MetricsDetail::Endpoints);
 
         for index in 0..1_000 {
-            let endpoint = format!("r3-series-overflow-{index}:2135");
+            let endpoint = ep(&format!("r10e-endpoint-{index}:2135"));
             recorder.grpc_request(
                 &endpoint,
                 "ydb.api.v1.QueryService",
@@ -1356,12 +1548,9 @@ mod tests {
                 "ok",
                 Duration::from_millis(1),
             );
-            if index >= 2 {
-                assert_eq!(interning::lookup(&endpoint), None);
-            }
         }
-        assert_eq!(capture.count("ydb_grpc_requests_total"), 3);
-        assert_eq!(capture.count("ydb_grpc_request_duration_seconds"), 3);
+        assert_eq!(capture.count("ydb_grpc_requests_total"), 1_000);
+        assert_eq!(capture.count("ydb_grpc_request_duration_seconds"), 1_000);
 
         let mut endpoints: Vec<String> = capture
             .registered()
@@ -1381,14 +1570,129 @@ mod tests {
             })
             .collect();
         endpoints.sort_unstable();
-        assert_eq!(
-            endpoints,
-            vec![
-                "__other__".to_string(),
-                "r3-series-overflow-0:2135".to_string(),
-                "r3-series-overflow-1:2135".to_string(),
-            ]
+        assert!(!endpoints.iter().any(|endpoint| endpoint == "__other__"));
+        let mut expected: Vec<String> = (0..1_000)
+            .map(|index| format!("r10e-endpoint-{index}:2135"))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(endpoints, expected);
+    }
+
+    fn emit_all_grpc_families(recorder: &DefaultMetricsRecorder, endpoint: &Arc<str>) {
+        recorder.grpc_request(
+            endpoint,
+            "ydb.api.v1.QueryService",
+            "ExecuteQuery",
+            "unavailable",
+            Duration::from_millis(1),
         );
+        recorder.grpc_stream_message(
+            endpoint,
+            "ydb.api.v1.QueryService",
+            "ExecuteQuery",
+            StreamDirection::Received,
+        );
+        recorder.grpc_connections_add(endpoint, GrpcConnectionState::Active, 1.0);
+        recorder.grpc_connection_establish(endpoint, false, Duration::from_millis(1));
+    }
+
+    fn emit_bound_grpc_families(metrics: &dyn GrpcEndpointMetrics) {
+        metrics.grpc_request(
+            "ydb.api.v1.QueryService",
+            "ExecuteQuery",
+            "unavailable",
+            Duration::from_millis(1),
+        );
+        metrics.grpc_stream_message(
+            "ydb.api.v1.QueryService",
+            "ExecuteQuery",
+            StreamDirection::Received,
+        );
+        metrics.grpc_connections_add(GrpcConnectionState::Active, 1.0);
+        metrics.grpc_connection_establish(false, Duration::from_millis(1));
+    }
+
+    const GRPC_DYNAMIC_SERIES: [&str; 6] = [
+        "ydb_grpc_requests_total",
+        "ydb_grpc_request_duration_seconds",
+        "ydb_grpc_errors_total",
+        "ydb_grpc_stream_messages_total",
+        "ydb_grpc_connections",
+        "ydb_grpc_connection_establish_seconds",
+    ];
+
+    #[test]
+    fn removing_endpoint_purges_all_six_dynamic_caches() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>)
+                .with_metrics_detail(MetricsDetail::Endpoints);
+
+        let removed = ep("removed:2135");
+        let retained = ep("retained:2135");
+        emit_all_grpc_families(&recorder, &removed);
+        emit_all_grpc_families(&recorder, &retained);
+        recorder.grpc_remove_endpoint(&removed);
+        emit_all_grpc_families(&recorder, &removed);
+        emit_all_grpc_families(&recorder, &retained);
+
+        for name in GRPC_DYNAMIC_SERIES {
+            assert_eq!(
+                capture.count(name),
+                3,
+                "{name} must re-register only the removed endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn active_bound_operations_do_not_reinsert_purged_endpoint_caches() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>)
+                .with_metrics_detail(MetricsDetail::Endpoints);
+        let endpoint = ep("removed-during-rpc:2135");
+        let bound = recorder.grpc_endpoint(&endpoint);
+        emit_bound_grpc_families(bound.as_ref());
+        recorder.grpc_remove_endpoint(&endpoint);
+
+        emit_bound_grpc_families(bound.as_ref());
+        for name in GRPC_DYNAMIC_SERIES {
+            assert_eq!(
+                capture.count(name),
+                1,
+                "{name} must stay detached after the endpoint purge"
+            );
+        }
+
+        emit_all_grpc_families(&recorder, &endpoint);
+        for name in GRPC_DYNAMIC_SERIES {
+            assert_eq!(
+                capture.count(name),
+                2,
+                "{name} must not find the detached active-operation partition"
+            );
+        }
+    }
+
+    #[test]
+    fn removing_endpoint_preserves_basic_aggregated_handles() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
+        let removed = ep("removed:2135");
+
+        emit_all_grpc_families(&recorder, &removed);
+        recorder.grpc_remove_endpoint(&removed);
+        emit_all_grpc_families(&recorder, &removed);
+
+        for name in GRPC_DYNAMIC_SERIES {
+            assert_eq!(
+                capture.count(name),
+                1,
+                "{name} aggregated handle must survive endpoint cleanup"
+            );
+        }
     }
 
     #[test]
@@ -1400,7 +1704,7 @@ mod tests {
 
         for _ in 0..5 {
             recorder.grpc_request(
-                "ep-1:2135",
+                &ep("ep-1:2135"),
                 "ydb.api.v1.TableService",
                 "ExecuteDataQuery",
                 "ok",
@@ -1418,7 +1722,7 @@ mod tests {
 
         // A different endpoint is a new series: one more registration each.
         recorder.grpc_request(
-            "ep-2:2135",
+            &ep("ep-2:2135"),
             "ydb.api.v1.TableService",
             "ExecuteDataQuery",
             "ok",
@@ -1430,7 +1734,7 @@ mod tests {
         // Known combinations stay cached; emissions keep flowing.
         for _ in 0..5 {
             recorder.grpc_request(
-                "ep-1:2135",
+                &ep("ep-1:2135"),
                 "ydb.api.v1.TableService",
                 "ExecuteDataQuery",
                 "ok",
@@ -1453,7 +1757,7 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..10 {
                         recorder.grpc_request(
-                            "ep-race:2135",
+                            &ep("ep-race:2135"),
                             "ydb.api.v1.TableService",
                             "ExecuteDataQuery",
                             "ok",
@@ -1481,14 +1785,14 @@ mod tests {
         );
 
         recorder.grpc_request(
-            "ep:2135",
+            &ep("ep:2135"),
             "ydb.api.v1.QueryService",
             "ExecuteQuery",
             "ok",
             Duration::from_millis(5),
         );
         recorder.grpc_request(
-            "ep:2135",
+            &ep("ep:2135"),
             "ydb.api.v1.QueryService",
             "ExecuteQuery",
             "unavailable",
@@ -1514,20 +1818,20 @@ mod tests {
         );
 
         recorder.grpc_stream_message(
-            "ep:2135",
+            &ep("ep:2135"),
             "ydb.api.v1.QueryService",
             "ExecuteQuery",
             StreamDirection::Sent,
         );
         assert_eq!(test.counter_value("ydb_grpc_stream_messages_total"), 1);
 
-        recorder.grpc_connections_add("ep:2135", GrpcConnectionState::Active, 1.0);
+        recorder.grpc_connections_add(&ep("ep:2135"), GrpcConnectionState::Active, 1.0);
         assert_eq!(
             test.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
             1.0
         );
 
-        recorder.grpc_connection_establish("ep:2135", true, Duration::from_millis(10));
+        recorder.grpc_connection_establish(&ep("ep:2135"), true, Duration::from_millis(10));
         assert_eq!(
             test.histogram_count("ydb_grpc_connection_establish_seconds"),
             1
@@ -1635,8 +1939,14 @@ mod tests {
             Arc::clone(&test) as Arc<dyn MetricsBackend>,
         ));
 
-        recorder.grpc_request("ep", "service", "method", "ok", Duration::from_millis(5));
-        recorder.grpc_connection_establish("ep", true, Duration::from_millis(10));
+        recorder.grpc_request(
+            &ep("ep"),
+            "service",
+            "method",
+            "ok",
+            Duration::from_millis(5),
+        );
+        recorder.grpc_connection_establish(&ep("ep"), true, Duration::from_millis(10));
         recorder.session_pool_acquire(SessionPoolAcquireResult::Ok, Duration::from_millis(3));
         recorder.session_pool_session_create(Duration::from_millis(30));
         recorder.session_pool_session_use(Duration::from_millis(100));
@@ -2033,6 +2343,10 @@ mod tests {
     }
 
     impl MetricsRecorder for CountingRecorder {
+        fn grpc_endpoint(&self, endpoint: &Arc<str>) -> Arc<dyn GrpcEndpointMetrics> {
+            test_recorder::TestRecorder::new().grpc_endpoint(endpoint)
+        }
+
         fn client_new_counter(&self) -> &CounterHandle {
             self.counter_getter()
         }
