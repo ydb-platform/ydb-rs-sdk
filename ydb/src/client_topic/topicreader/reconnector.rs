@@ -119,6 +119,8 @@ impl Reconnector {
         }
     }
 
+    // `instrument(err)` generates an `Ok` arm that is unreachable for `Infallible`.
+    #[allow(unreachable_code)]
     #[instrument(skip_all, err)]
     async fn reconnect_loop(self) -> YdbResult<Infallible> {
         let Self {

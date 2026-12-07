@@ -1689,12 +1689,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "opentelemetry-semantic-conventions"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc1b6902ff63b32ef6c489e8048c5e253e2e4a803ea3ea7e783914536eb15c52"
-
-[[package]]
 name = "opentelemetry_sdk"
 version = "0.27.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2710,7 +2704,6 @@ dependencies = [
  "hdrhistogram",
  "opentelemetry 0.27.1",
  "opentelemetry-otlp 0.27.0",
- "opentelemetry-semantic-conventions",
  "opentelemetry_sdk 0.27.1",
  "rand 0.8.5",
  "rand_core 0.6.4",
@@ -3930,7 +3923,7 @@ checksum = "ea2f10b9bb0928dfb1b42b65e1f9e36f7f54dbdf08457afefb38afcdec4fa2bb"
 
 [[package]]
 name = "ydb"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "async_once",
@@ -3957,7 +3950,6 @@ dependencies = [
  "pbjson-types",
  "prometheus",
  "prost 0.14.1",
- "prost-types",
  "rand 0.8.5",
  "rayon",
  "reqwest 0.11.27",
@@ -3965,7 +3957,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "time",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -3984,12 +3975,8 @@ dependencies = [
 name = "ydb-grpc"
 version = "0.2.2"
 dependencies = [
- "pbjson",
- "pbjson-build",
- "pbjson-types",
  "prost 0.14.1",
  "prost-build",
- "prost-types",
  "serde",
  "tonic 0.14.2",
  "tonic-prost",
