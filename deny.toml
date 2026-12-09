@@ -61,6 +61,12 @@ ignore = [
     # `jiff`; the one in `pbjson-types` cannot until `pbjson` drops it. Review
     # when `pbjson-types` no longer depends on `chrono`.
     "RUSTSEC-2026-0543",
+    # `curve25519-dalek` 4.1.3, wrong scalar multiplication in the AVX-512
+    # backend, fixed only in 5.1.0. It is reached through `jsonwebtoken` ->
+    # `ed25519-dalek`; the SDK signs PS256 only (`credentials.rs`). 4.1.3 uses
+    # that backend only when built with nightly. Review when `jsonwebtoken`
+    # moves to `curve25519-dalek` 5.1; the entry then must go.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
