@@ -393,15 +393,14 @@ impl QueryClient {
             Err(error) => return lease.finish(Err(error)),
         };
 
-        let mut tx = Transaction::new(
+        Ok(Transaction::new(
             query_client,
             lease,
             options,
             retry_deadline,
             self.ctx.metrics_names.clone(),
-        );
-        tx.ctx.table_path_prefix_pragma = self.ctx.table_path_prefix_pragma.clone();
-        Ok(tx)
+            self.ctx.table_path_prefix_pragma.clone(),
+        ))
     }
 
     /// Analyze a query's execution plan without running it (`EXEC_MODE_EXPLAIN`).
@@ -528,9 +527,17 @@ impl Transaction {
         options: TransactionOptions,
         retry_deadline: Option<Instant>,
         metrics_names: MetricsNames,
+        table_path_prefix_pragma: Option<String>,
     ) -> Self {
         Self {
-            ctx: tx_exec_context(query_client, lease, options, retry_deadline, metrics_names),
+            ctx: tx_exec_context(
+                query_client,
+                lease,
+                options,
+                retry_deadline,
+                metrics_names,
+                table_path_prefix_pragma,
+            ),
         }
     }
 
@@ -735,6 +742,7 @@ mod unit_tests {
             TransactionOptions::default(),
             None,
             MetricsNames::new(None),
+            None,
         )
     }
 

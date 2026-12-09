@@ -911,9 +911,10 @@ pub(crate) fn tx_exec_context(
     options: TransactionOptions,
     retry_deadline: Option<Instant>,
     metrics_names: MetricsNames,
+    table_path_prefix_pragma: Option<String>,
 ) -> TxExecContext {
     TxExecContext {
-        table_path_prefix_pragma: None,
+        table_path_prefix_pragma,
         tx_mode: options.mode(),
         begin: options.begin(),
         state: TxState::Active(ActiveTx::new(client, lease)),
@@ -1003,6 +1004,7 @@ mod unit_tests {
             TransactionOptions::default(),
             None,
             MetricsNames::new(None),
+            None,
         )
     }
 
