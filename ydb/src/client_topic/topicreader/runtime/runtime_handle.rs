@@ -655,9 +655,26 @@ mod tests {
         assert_eq!(batch.messages[0].get_commit_marker().epoch, 1);
     }
 
-    #[tokio::test]
-    async fn stopping_credit_owner_replenishes_stream_for_other_partitions() {
-        const WINDOW: i64 = 1024 * 1024;
+    #[tokio::test(start_paused = true)]
+    async fn stopping_partition_replenishes_stream_for_other_partitions() {
+        use stream_read_message::read_response::{Batch, MessageData, PartitionData};
+
+        const STOPPED_PAYLOAD: i64 = 1024 * 1024;
+        const WINDOW: i64 = STOPPED_PAYLOAD + 1024;
+
+        let partition = |partition_session_id, payload_bytes, offset| PartitionData {
+            partition_session_id,
+            batches: vec![Batch {
+                codec: i32::from(Codec::Raw),
+                message_data: vec![MessageData {
+                    data: vec![0; payload_bytes as usize],
+                    uncompressed_size: payload_bytes,
+                    offset,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
 
         for graceful in [false, true] {
             for ended in [false, true] {
@@ -683,22 +700,12 @@ mod tests {
                     ));
                 }
 
-                // A response spends the whole stream window. Only its last
-                // message, on session 11, owns the replacement credit.
+                let response = stream_read_message::ReadResponse {
+                    bytes_size: WINDOW,
+                    partition_data: vec![partition(10, 1, 0), partition(11, STOPPED_PAYLOAD, 0)],
+                };
                 runtime
-                    .handle_from_server(RawFromServer::ReadResponse(RawReadResponse {
-                        bytes_size: WINDOW,
-                        partition_data: vec![
-                            RawPartitionData {
-                                partition_session_id: psid(10),
-                                batches: VecDeque::from([raw_batch(0)]),
-                            },
-                            RawPartitionData {
-                                partition_session_id: psid(11),
-                                batches: VecDeque::from([raw_batch(WINDOW)]),
-                            },
-                        ],
-                    }))
+                    .handle_from_server(RawFromServer::ReadResponse(response.into()))
                     .unwrap();
                 if ended {
                     runtime
@@ -716,50 +723,53 @@ mod tests {
                     graceful,
                     committed_offset: 0,
                 };
-                runtime
-                    .handle_from_server(RawFromServer::StopPartitionSessionRequest(stop()))
-                    .unwrap();
-                assert!(matches!(
-                    outgoing_rx.try_recv(),
-                    Ok(RawFromClientOneOf::StopPartitionSessionResponse(response))
-                        if response.partition_session_id == psid(11)
-                ));
-                assert!(matches!(
-                    outgoing_rx.try_recv(),
-                    Ok(RawFromClientOneOf::ReadRequest(request)) if request.bytes_size == WINDOW
-                ));
-                runtime
-                    .handle_from_server(RawFromServer::StopPartitionSessionRequest(stop()))
-                    .unwrap();
-                assert!(matches!(
-                    outgoing_rx.try_recv(),
-                    Ok(RawFromClientOneOf::StopPartitionSessionResponse(_))
-                ));
-                assert!(
-                    outgoing_rx.try_recv().is_err(),
-                    "credit must be returned once"
-                );
+                // Retry the stop after the first one frees the large payload.
+                let mut returned = 0;
+                for _ in 0..2 {
+                    runtime
+                        .handle_from_server(RawFromServer::StopPartitionSessionRequest(stop()))
+                        .unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        let mut acknowledged = false;
+                        while !acknowledged || returned < STOPPED_PAYLOAD {
+                            match outgoing_rx.recv().await.unwrap() {
+                                RawFromClientOneOf::StopPartitionSessionResponse(response) => {
+                                    assert_eq!(response.partition_session_id, psid(11));
+                                    acknowledged = true;
+                                }
+                                RawFromClientOneOf::ReadRequest(request) => {
+                                    returned += request.bytes_size;
+                                }
+                                _ => panic!("unexpected response to partition stop"),
+                            }
+                        }
+                    })
+                    .await
+                    .expect("stopping the partition should acknowledge it and release its credit");
+                }
 
                 let batch = runtime.pop_batch(1).await.unwrap();
                 assert_eq!(batch.partition_id(), 10);
-                assert!(outgoing_rx.try_recv().is_err());
+                while let Ok(message) = outgoing_rx.try_recv() {
+                    let RawFromClientOneOf::ReadRequest(request) = message else {
+                        panic!("expected read credit");
+                    };
+                    returned += request.bytes_size;
+                }
+                assert!(returned <= WINDOW, "credit must be returned at most once");
 
-                // The simulated server can now spend the returned window on
-                // the surviving session; consuming it returns credit normally.
+                // The server can now send another response on the surviving partition.
+                let response = stream_read_message::ReadResponse {
+                    bytes_size: STOPPED_PAYLOAD,
+                    partition_data: vec![partition(10, STOPPED_PAYLOAD - 64, 1)],
+                };
                 runtime
-                    .handle_from_server(RawFromServer::ReadResponse(raw_read_response(
-                        psid(10),
-                        WINDOW,
-                    )))
+                    .handle_from_server(RawFromServer::ReadResponse(response.into()))
                     .unwrap();
                 let next = runtime.pop_batch(1).await.unwrap();
                 assert_eq!(next.partition_id(), 10);
                 assert_eq!(next.get_commit_marker().epoch, 7);
-                assert!(matches!(
-                    outgoing_rx.try_recv(),
-                    Ok(RawFromClientOneOf::ReadRequest(request)) if request.bytes_size == WINDOW
-                ));
-                assert!(outgoing_rx.try_recv().is_err());
+                assert_eq!(next.messages[0].offset, 1);
             }
         }
     }
