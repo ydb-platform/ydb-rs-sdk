@@ -197,56 +197,39 @@ impl RuntimeHandle {
             graceful, committed_offset, "topic reader received stop partition session request"
         );
 
-        let mut stop_error: Option<YdbError> = None;
-        {
-            let mut state = self.lock_state()?;
-            let State::Active(active) = &mut *state else {
-                return Ok(());
-            };
+        let mut state = self.lock_state()?;
+        let State::Active(active) = &mut *state else {
+            return Ok(());
+        };
 
-            // TODO: Support graceful stops by retaining the session until its buffered
-            // messages can be processed and committed before sending the response. For
-            // now, deliberately ignore `graceful` and remove the session immediately.
-            // The server may later send a non-graceful stop; acknowledge it again if it
-            // arrives. Other messages for unknown sessions indicate desynchronization.
-            if active.buffer.is_active_session(partition_session_id) {
-                stop_error = active.buffer.stop(partition_session_id).err().map(|err| {
-                    warn!(
-                        %partition_session_id,
-                        error = %err,
-                        "topic reader failed to stop partition session in buffer, still sending response"
-                    );
-                    err
-                });
-                active.pending_commits.stop(
+        // TODO: Support graceful stops by retaining the session until its buffered
+        // messages can be processed and committed before sending the response. For
+        // now, deliberately ignore `graceful` and remove the session immediately.
+        // The server may later send a non-graceful stop; acknowledge it again if it
+        // arrives. Other messages for unknown sessions indicate desynchronization.
+        if active.buffer.stop(partition_session_id) {
+            active.pending_commits.stop(
+                partition_session_id,
+                Some(committed_offset),
+                &YdbError::custom(format!(
+                    "partition session stopped by server: {partition_session_id}"
+                )),
+            );
+        } else {
+            debug!(
+                %partition_session_id,
+                committed_offset,
+                "topic reader stop partition session request for inactive session"
+            );
+        }
+
+        active
+            .connection
+            .send(RawFromClientOneOf::StopPartitionSessionResponse(
+                RawStopPartitionSessionResponse {
                     partition_session_id,
-                    Some(committed_offset),
-                    &YdbError::custom(format!(
-                        "partition session stopped by server: {partition_session_id}"
-                    )),
-                );
-            } else {
-                debug!(
-                    %partition_session_id,
-                    committed_offset,
-                    "topic reader stop partition session request for inactive session"
-                );
-            }
-
-            active
-                .connection
-                .send(RawFromClientOneOf::StopPartitionSessionResponse(
-                    RawStopPartitionSessionResponse {
-                        partition_session_id,
-                    },
-                ))?;
-        }
-
-        if let Some(err) = stop_error {
-            return Err(err);
-        }
-
-        Ok(())
+                },
+            ))
     }
 
     fn handle_end_partition_session(&self, req: RawEndPartitionSession) -> YdbResult<()> {
@@ -680,40 +663,6 @@ mod tests {
         assert!(outgoing_rx.try_recv().is_err());
 
         assert!(runtime.commit(commit_marker(0)).is_err());
-    }
-
-    #[test]
-    fn stop_partition_session_response_is_sent_when_buffer_stop_fails() {
-        let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
-        let runtime = RuntimeHandle::with_connection(Connection::new(outgoing_tx, 0));
-        activate_test_session(&runtime, 0);
-
-        {
-            let mut state = runtime.lock_state().expect("runtime state should lock");
-            let State::Active(active) = &mut *state else {
-                panic!("runtime should be active");
-            };
-            // Corrupt mapping so stop() returns an internal consistency error.
-            active.buffer.replace_partition_mapping(pid(20), psid(20));
-        }
-
-        let req = RawStopPartitionSessionRequest {
-            partition_session_id: psid(10),
-            graceful: false,
-            committed_offset: 5,
-        };
-        assert!(
-            runtime
-                .handle_from_server(RawFromServer::StopPartitionSessionRequest(req))
-                .is_err()
-        );
-        let response = outgoing_rx
-            .try_recv()
-            .expect("stop response should still be sent");
-        let RawFromClientOneOf::StopPartitionSessionResponse(response) = response else {
-            panic!("expected stop partition session response");
-        };
-        assert_eq!(response.partition_session_id, psid(10));
     }
 
     #[test]
