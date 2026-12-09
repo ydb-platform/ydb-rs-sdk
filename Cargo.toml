@@ -21,6 +21,11 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 incompatible_msrv = "warn"
 
+[workspace.lints.cargo]
+# A partial feature build can omit a valid use; CI denies warnings in the full source check.
+unused_dependencies = "warn"
+unused_workspace_dependencies = "deny"
+
 # Every third-party dependency of every workspace member is declared here and
 # inherited with `{ workspace = true }`. A version requirement must not appear in
 # a member manifest: one requirement per crate is what keeps a single version of
@@ -35,12 +40,9 @@ ydb-grpc = { version = "0.2.2", path = "ydb-grpc" }
 
 # Protobuf and gRPC stack. Versions inside each family must match, and `prost`
 # must match the `prost` that `tonic-prost` and `pbjson` are built against.
-pbjson = "0.8.0"
-pbjson-build = "0.8.0"
 pbjson-types = "0.8.0"
 prost = "0.14.1"
 prost-build = "0.14.1"
-prost-types = "0.14.1"
 # The crypto provider is chosen by the consumer, not here: `ydb` exposes it as
 # a feature so a binary can take `aws-lc-rs` instead of linking both.
 tonic = { version = "0.14.2", features = ["tls-native-roots"] }
@@ -84,7 +86,6 @@ flate2 = "1.1.9"
 num = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-time = "0.3"
 url = "2.2"
 uuid = { version = "1.17.0", features = ["v4", "v7"] }
 
@@ -114,7 +115,6 @@ jsonwebtoken = "11"
 metrics = "0.24.6"
 opentelemetry = "0.32.0"
 opentelemetry-otlp = { version = "0.32.0", default-features = false }
-opentelemetry-semantic-conventions = "0.32"
 opentelemetry_sdk = "0.32.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

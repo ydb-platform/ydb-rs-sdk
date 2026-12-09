@@ -6,7 +6,7 @@
 |------|-------|
 | Edition | 2021 |
 | MSRV | 1.88 (`rust-version` in workspace `Cargo.toml`; Query `retry_tx` needs `AsyncFnMut`) |
-| CI Rust versions | 1.88 (tests + proto generation), 1.99.1 (fmt + lint + tests + publish + SLO workload builds) |
+| CI Rust versions | 1.88 (tests + proto generation), 1.100.0 (fmt + lint + tests + publish + SLO workload builds) |
 | Async runtime | Tokio 1.x |
 | gRPC | tonic 0.14, prost 0.14, pbjson 0.8 |
 | TLS | rustls via tonic features (`tls-ring`, `tls-native-roots`); `reqwest` uses `rustls-no-provider` so `ring` stays the only crypto provider in the tree |
@@ -36,10 +36,10 @@ CI uses `ydbplatform/local-ydb:nightly` (see `rust-tests.yml`); image tag may di
 
 | Workflow | Trigger | What it runs |
 |----------|---------|--------------|
-| `linter.yaml` | push/PR to `master` | `cargo fmt --check`, `cargo clippy` on Rust 1.99.1 |
-| `rust-tests.yml` | push/PR + nightly cron | `cargo test --workspace --doc`, `cargo test --include-ignored` against `local-ydb:nightly` on MSRV and Rust 1.99.1 |
-| `publish-crate.yml` | manual dispatch | version bump + crates.io publish on Rust 1.99.1 |
-| `slo.yml` | PR label `SLO` + manual dispatch | SLO tests via `ydb-slo-action` v2; workload Docker images build on Rust 1.99.1 |
+| `linter.yaml` | push/PR to `master` | Formatting, Clippy and dependency usage checks on Rust 1.100.0; protobuf regeneration on MSRV |
+| `rust-tests.yml` | push/PR + nightly cron | `cargo test --workspace --doc`, `cargo test --include-ignored` against `local-ydb:nightly` on MSRV and Rust 1.100.0 |
+| `publish-crate.yml` | manual dispatch | version bump + crates.io publish on Rust 1.100.0 |
+| `slo.yml` | PR label `SLO` + manual dispatch | SLO tests via `ydb-slo-action` v2; workload Docker images build on Rust 1.100.0 |
 | `slo-report.yml` | after `SLO` workflow | Publishes SLO report to PR comment |
 | `dependencies.yml` | push/PR + nightly cron | `cargo deny` on the published graph (bans/licenses/sources) and advisories on the whole workspace, a `cargo tree` check that each build links one crypto provider, plus the `[workspace.dependencies]` inheritance check |
 
@@ -66,9 +66,9 @@ Duplicates that the workspace cannot collapse are listed in `[bans].skip` with t
 
 When a duplicate can only be avoided by holding a crate back, the hold goes in `Cargo.lock`, never as an upper bound in `[workspace.dependencies]`: a bound there is published in the `ydb` manifest and constrains every application that uses the same crate. The reason for the hold is a comment next to the requirement. Today there is one: `bon` stays at 3.9.x because 3.10 moved to `darling` 0.24 while `derive_builder` 0.20 — the last release — is capped at `darling` 0.20, and 3.9 accepts both. A `cargo update` that raises `bon` brings the `darling` duplicate back and fails the bans check; the way out is to drop `derive_builder` in favour of `bon`, or to take the duplicate back with a `[bans].skip` entry.
 
-MSRV-sensitive Clippy checks are enabled in root `[workspace.lints.clippy]` via `incompatible_msrv = "warn"`. Clippy derives the MSRV from each package's `rust-version`, inherited from root `[workspace.package]`; CI runs Clippy on Rust 1.99.1 and promotes warnings to errors with `-D warnings`.
+MSRV-sensitive Clippy checks are enabled in root `[workspace.lints.clippy]` via `incompatible_msrv = "warn"`. Clippy derives the MSRV from each package's `rust-version`, inherited from root `[workspace.package]`; CI runs Clippy on Rust 1.100.0 and promotes warnings to errors with `-D warnings`.
 
-The protobuf regeneration container (`ydb-grpc/generate-protobuf.Dockerfile`) intentionally uses Rust 1.88.0 to keep generated code buildable on the declared MSRV. SLO workload images intentionally use Rust 1.99.1.
+The protobuf regeneration container (`ydb-grpc/generate-protobuf.Dockerfile`) intentionally uses Rust 1.88.0 to keep generated code buildable on the declared MSRV. SLO workload images intentionally use Rust 1.100.0.
 
 Do not run `cargo update` or bump dependency versions unless the task requires it. When it does, run both `cargo deny` invocations afterwards: a refreshed lock is exactly where a new duplicate or advisory shows up.
 
