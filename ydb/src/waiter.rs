@@ -12,8 +12,7 @@ use tokio::sync::watch;
 pub trait Waiter: Send + Sync {
     /// Wait until ready
     ///
-    /// Implementations return immediately once readiness has been reached at
-    /// least once, and return an error if the component failed to become ready.
+    /// The result can be an error also after a call that returned `Ok`.
     async fn wait(&self) -> YdbResult<()>;
 }
 

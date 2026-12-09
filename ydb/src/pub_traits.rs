@@ -42,10 +42,10 @@ pub trait Credentials: Send + Sync {
     /// The implementation may block (spawn a command, make a network request);
     /// it is called from a thread where blocking is allowed.
     ///
-    /// A successful result is cached until the returned renewal deadline, after
-    /// which `create_token` is called again in background. While renewal keeps
-    /// failing the previously cached token stays in use, so `next_renew`
-    /// should leave room before the real expiration for retries.
+    /// The SDK keeps the token and calls `create_token` again at the renewal
+    /// time. Only the credentials in the SDK can set this time. Until the
+    /// renewal is complete, requests use the previous token. If the last retry
+    /// of the renewal gives an error, requests get this error.
     fn create_token(&self) -> YdbResult<TokenInfo>;
 
     /// Short description used in logs and in the `Debug` output

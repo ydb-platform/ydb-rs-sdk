@@ -256,6 +256,9 @@ impl YdbStatusError {
 }
 
 /// Severity of issue
+///
+/// The numbers of the levels are from
+/// [`ydb_issue_message.proto`](https://github.com/ydb-platform/ydb-api-protos/blob/47ddff5778b00b02ba928493cd14c2e779b130e3/protos/ydb_issue_message.proto#L21-L26).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 pub enum YdbIssueSeverity {
