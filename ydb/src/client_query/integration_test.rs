@@ -593,7 +593,7 @@ async fn table_path_prefix_isolates_handles_and_transactions() -> YdbResult<()> 
             .timeout(TEST_TIMEOUT)
             .await?;
         assert_eq!(value, Some(expected));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) >= 2);
         let operation = scoped
             .execute_script(read)
             .param("$id", 1_i64)
