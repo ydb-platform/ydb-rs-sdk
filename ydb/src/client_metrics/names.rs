@@ -110,9 +110,6 @@ pub(crate) struct MetricsNames {
     pub query_result_bytes: [HistogramHandle; QueryOperation::LABEL_COUNT],
     pub query_transactions_total: [CounterHandle; QueryTransactionResult::LABEL_COUNT],
     pub query_transaction_duration_seconds: HistogramHandle,
-    /// Canonical query-name ids for the named query series
-    /// (`ydb_query_named_*`).
-    pub query_names: super::query_names::QueryNameRegistry,
     /// Handle caches for the dynamic series (runtime string labels).
     pub dynamic: DynamicCaches,
     /// Static label prefix (driver name + extra labels), prepended to dynamic
@@ -378,7 +375,6 @@ impl MetricsNames {
                 "ydb retried transaction duration including all attempts",
                 base,
             ),
-            query_names: super::query_names::QueryNameRegistry::default(),
             dynamic: DynamicCaches::default(),
             base_labels: base.to_vec(),
             backend,

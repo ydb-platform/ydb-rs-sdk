@@ -35,9 +35,9 @@ Service clients (`TableClient`, `QueryClient`, …) are lightweight handles clon
 
 ## Metrics ownership
 
-`ClientBuilder` constructs a crate-private `MetricsRecorder` over the public `MetricsBackend` interface. Static metric handles live in `MetricsNames`; dynamic handles use per-recorder caches. gRPC endpoint labels are not globally interned: each `ConnectionPool` entry owns the original `Arc<str>` and a bound `GrpcEndpointMetrics` context shared by its channels, calls, and streams.
+`ClientBuilder` constructs a crate-private `MetricsRecorder` over the public `MetricsBackend` interface. Static metric handles live in `MetricsNames`; dynamic handles use per-recorder caches. gRPC endpoint labels are not globally interned: each `ConnectionPool` entry owns an `Arc<EndpointContext>` containing the original `Arc<str>` and a bound `GrpcEndpointMetrics` context. Channels stamp that shared context into calls, and stream contexts retain its bound handles.
 
-After a successful discovery update, a weak pool subscriber removes stale pool entries and all six endpoint-partitioned gRPC caches. Active operations retain detached partitions without reinserting them into the shared cache. Pool removal decrements the active-entry gauge exactly once; external metric backends may retain already registered series. `MetricsDetail::Basic` aggregates without endpoint labels, while `Endpoints` preserves every original address.
+After a successful discovery update, a weak pool subscriber removes stale pool entries and all six endpoint-partitioned gRPC caches. Active operations retain detached partitions without reinserting them into the shared cache, so the last SDK reference is released only after pool removal and completion of the remaining context owners. Pool removal decrements the active-entry gauge exactly once; external metric backends may retain already registered series. Independent discovery and balancer subscribers may temporarily recreate a removed address before the next successful update; this is bounded re-creation, not a leak. `MetricsDetail::Basic` aggregates without endpoint labels, while `Endpoints` preserves every original address.
 
 ## Table vs Query clients
 

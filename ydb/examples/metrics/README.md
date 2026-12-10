@@ -136,10 +136,16 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   `ydb_query_named_result_rows{query_name}`,
   `ydb_query_named_result_bytes{query_name}`. Use constants or a small, bounded
   set of generated names (for example, one per request handler), matching
-  `[a-z0-9_]{1,64}`. Static strings and owned `String` values are both accepted.
-  Never use query text, parameters, identifiers, or other unbounded runtime
-  data. The default metrics adapter logs one warning per malformed name and
-  records it under `query_name="__invalid__"` without interrupting the query.
+  `[a-z0-9_]{1,64}`. Static strings and owned `String` values are accepted as
+  `Cow<'static, str>`. Never use query text, parameters, identifiers, or other
+  unbounded runtime data. The default metrics adapter records malformed names
+  under `query_name="__invalid__"` without interrupting the query and logs a
+  one warning for every named-metric record with a malformed name (usually two
+  or three per request). All malformed names share a single
+  cache entry (`__invalid__`). Each client keeps at most 1000 query-name handle
+  entries in an internal FIFO cache. This is not a name limit or an overflow
+  bucket: an evicted name is registered again with its original label, while an
+  external backend may retain all previously registered series.
 
 ## Known limitations
 
@@ -149,7 +155,8 @@ sets are otherwise closed enums — dashboards must use these exact strings:
 - `ydb_grpc_connections{state="idle"}` is **never emitted**: pool channels are
   created with `connect_lazy`, so an idle live-socket state cannot be observed.
   The gauge tracks pool entries, not live sockets. Each initialized entry adds
-  one to `state="active"`; dropping its pool subtracts that contribution.
+  one to `state="active"`; dropping its pool or removing the entry after a
+  successful discovery subtracts that contribution exactly once.
 - `ydb_session_pool_acquire_total{result="timeout|error"}` needs an
   overloaded or unavailable YDB; see the retry experiment above.
 

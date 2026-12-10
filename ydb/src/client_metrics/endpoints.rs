@@ -8,5 +8,6 @@ pub enum MetricsDetail {
     #[default]
     Basic,
     /// Split gRPC series by their original endpoint addresses.
+    /// External backends may retain series already registered for removed endpoints.
     Endpoints,
 }

@@ -61,15 +61,12 @@ impl GrpcInterceptor for AuthGrpcInterceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client_metrics::MetricsRecorder;
-    use crate::client_metrics::test_recorder::TestRecorder;
     use crate::credentials::credentials_ref;
     use crate::grpc_wrapper::metrics_interceptor::MetricsInterceptor;
     use crate::grpc_wrapper::runtime_interceptors::MultiInterceptor;
     use crate::pub_traits::{Credentials, TokenInfo};
     use crate::waiter::Waiter;
     use crate::{YdbError, YdbResult};
-    use std::sync::Arc;
 
     struct FailingCredentials;
 
@@ -87,8 +84,6 @@ mod tests {
             .await
             .expect_err("failing credentials must reject the initial token wait");
 
-        let recorder = Arc::new(TestRecorder::new());
-        let metrics: Arc<dyn MetricsRecorder> = recorder.clone();
         let auth = AuthGrpcInterceptor::new(DBCredentials {
             database: "/local".to_string(),
             token_cache,
@@ -96,7 +91,7 @@ mod tests {
         .expect("valid test database");
         let interceptor = MultiInterceptor::new()
             .with_interceptor(auth)
-            .with_interceptor(MetricsInterceptor::new(metrics));
+            .with_interceptor(MetricsInterceptor::new());
         let request = http::Request::builder()
             .uri("/Ydb.Query.V1.QueryService/ExecuteQuery")
             .body(tonic::body::Body::default())
@@ -120,18 +115,5 @@ mod tests {
             }
             other => panic!("unexpected interceptor error: {other}"),
         }
-
-        for name in ["ydb_grpc_requests_total", "ydb_grpc_errors_total"] {
-            assert_eq!(
-                recorder.counter_value(name),
-                0,
-                "auth failure must not emit {name}"
-            );
-        }
-        assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
-            0,
-            "auth failure must not emit request duration"
-        );
     }
 }

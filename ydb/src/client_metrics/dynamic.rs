@@ -13,7 +13,6 @@ use std::sync::{Arc, RwLock};
 use crate::grpc_wrapper::metrics_interceptor::GrpcCode;
 
 use super::backend::{CounterHandle, GaugeHandle, HistogramHandle};
-use super::endpoints::MetricsDetail;
 use super::interning;
 
 /// Cache key component for the `grpc_code` label: the closed gRPC status set
@@ -49,7 +48,7 @@ impl GrpcCodeKey {
 }
 
 // One key type per series, exactly mirroring its label set apart from the
-// endpoint, which is the outer key of EndpointCache. Series with different
+// endpoint, which is the outer key of EndpointSeriesCache. Series with different
 // label sets must not share a key: `ydb_grpc_request_duration_seconds` has no
 // `grpc_code` label.
 pub(crate) type GrpcRequestsKey = (usize, usize, GrpcCodeKey);
@@ -60,19 +59,29 @@ pub(crate) type GrpcConnectionsKey = usize;
 pub(crate) type GrpcConnectionEstablishKey = bool;
 pub(crate) type QueryErrorsKey = (usize, usize);
 pub(crate) type QueryTransactionRetriesKey = usize;
-pub(crate) type QueryNamedOperationsKey = (usize, usize);
-pub(crate) type QueryNamedErrorsKey = (usize, usize);
+
+/// All handles owned by one original query-name cache entry. Duration and
+/// result sizes are registered with the entry; result and status variants are
+/// nested lazy caches with the same eviction lifetime.
+pub(crate) struct QueryNamedHandles {
+    pub(crate) query_name: Arc<str>,
+    pub(crate) operations: RwLock<HashMap<usize, CounterHandle>>,
+    pub(crate) duration: HistogramHandle,
+    pub(crate) errors: RwLock<HashMap<usize, CounterHandle>>,
+    pub(crate) result_rows: HistogramHandle,
+    pub(crate) result_bytes: HistogramHandle,
+}
 
 /// Handles for one gRPC metric family, partitioned by endpoint only in
-/// [`MetricsDetail::Endpoints`] mode.
+/// [`MetricsDetail::Endpoints`](super::MetricsDetail::Endpoints) mode.
 pub(crate) type EndpointPartition<K, H> = Arc<RwLock<HashMap<K, H>>>;
 
-pub(crate) struct EndpointCache<K, H> {
+pub(crate) struct EndpointSeriesCache<K, H> {
     aggregated: HashMap<K, H>,
     endpoints: HashMap<Arc<str>, EndpointPartition<K, H>>,
 }
 
-impl<K, H> Default for EndpointCache<K, H> {
+impl<K, H> Default for EndpointSeriesCache<K, H> {
     fn default() -> Self {
         Self {
             aggregated: HashMap::new(),
@@ -81,36 +90,89 @@ impl<K, H> Default for EndpointCache<K, H> {
     }
 }
 
+macro_rules! define_grpc_dynamic_caches {
+    ($( $field:ident => ($key:ty, $handle:ty) ),+ $(,)?) => {
+        /// The six gRPC families share endpoint partitioning and discovery cleanup.
+        #[derive(Default)]
+        pub(crate) struct GrpcDynamicCaches {
+            $(pub(crate) $field: RwLock<EndpointSeriesCache<$key, $handle>>),+
+        }
+
+        /// Detachable per-endpoint partitions retained by in-flight operations.
+        pub(crate) struct GrpcEndpointPartitions {
+            $(pub(crate) $field: EndpointPartition<$key, $handle>),+
+        }
+
+        impl GrpcDynamicCaches {
+            pub(crate) fn endpoint_partitions(
+                &self,
+                endpoint: &Arc<str>,
+            ) -> GrpcEndpointPartitions {
+                GrpcEndpointPartitions {
+                    $($field: endpoint_partition_or_insert(&self.$field, endpoint)),+
+                }
+            }
+
+            pub(crate) fn remove_endpoint(&self, endpoint: &str) {
+                $(remove_endpoint(&self.$field, endpoint);)+
+            }
+        }
+    };
+}
+
+// One list drives cache ownership, partition construction, and discovery purge.
+define_grpc_dynamic_caches! {
+    grpc_requests => (GrpcRequestsKey, CounterHandle),
+    grpc_request_duration => (GrpcRequestDurationKey, HistogramHandle),
+    grpc_errors => (GrpcErrorsKey, CounterHandle),
+    grpc_stream_messages => (GrpcStreamMessagesKey, CounterHandle),
+    grpc_connections => (GrpcConnectionsKey, GaugeHandle),
+    grpc_connection_establish => (GrpcConnectionEstablishKey, HistogramHandle),
+}
+
 /// Handle caches for the dynamic series (runtime string labels), stored inside
 /// [`MetricsNames`](super::names::MetricsNames) (so handles stay bound to its
 /// recorder's backend).
 #[derive(Default)]
 pub(crate) struct DynamicCaches {
-    pub(crate) grpc_requests: RwLock<EndpointCache<GrpcRequestsKey, CounterHandle>>,
-    pub(crate) grpc_request_duration:
-        RwLock<EndpointCache<GrpcRequestDurationKey, HistogramHandle>>,
-    pub(crate) grpc_errors: RwLock<EndpointCache<GrpcErrorsKey, CounterHandle>>,
-    pub(crate) grpc_stream_messages: RwLock<EndpointCache<GrpcStreamMessagesKey, CounterHandle>>,
-    pub(crate) grpc_connections: RwLock<EndpointCache<GrpcConnectionsKey, GaugeHandle>>,
-    pub(crate) grpc_connection_establish:
-        RwLock<EndpointCache<GrpcConnectionEstablishKey, HistogramHandle>>,
+    pub(crate) grpc: GrpcDynamicCaches,
     /// `ydb_query_errors_total` keyed by (operation index, interned status code).
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
     /// `ydb_query_transaction_retries_total` keyed by interned status code.
     pub(crate) query_tx_retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
-    /// `ydb_query_named_operations_total` keyed by (canonical interned query
-    /// name, result index).
-    pub(crate) query_named_operations: RwLock<HashMap<QueryNamedOperationsKey, CounterHandle>>,
-    /// `ydb_query_named_operation_duration_seconds` keyed by canonical
-    /// interned query name.
-    pub(crate) query_named_operation_duration: RwLock<HashMap<usize, HistogramHandle>>,
-    /// `ydb_query_named_errors_total` keyed by (canonical interned query name,
-    /// interned status code).
-    pub(crate) query_named_errors: RwLock<HashMap<QueryNamedErrorsKey, CounterHandle>>,
-    /// `ydb_query_named_result_rows` keyed by canonical interned query name.
-    pub(crate) query_named_result_rows: RwLock<HashMap<usize, HistogramHandle>>,
-    /// `ydb_query_named_result_bytes` keyed by canonical interned query name.
-    pub(crate) query_named_result_bytes: RwLock<HashMap<usize, HistogramHandle>>,
+    /// Named query handles keyed by canonical string with bounded FIFO eviction.
+    pub(crate) query_named: super::query_names::QueryNameCache<QueryNamedHandles>,
+}
+
+/// Shared lock and double-check implementation for dynamic handle maps and caches.
+pub(crate) fn cached_in<C, K, H>(
+    cache: &RwLock<C>,
+    key: K,
+    get: impl Fn(&C, &K) -> Option<H>,
+    insert: impl FnOnce(&mut C, K, H),
+    build: impl FnOnce() -> H,
+) -> H
+where
+    H: Clone,
+{
+    if let Some(hit) = get(
+        &cache
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        &key,
+    ) {
+        return hit;
+    }
+
+    let mut cache = cache
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(hit) = get(&cache, &key) {
+        return hit;
+    }
+    let handle = build();
+    insert(&mut cache, key, handle.clone());
+    handle
 }
 
 /// Cached handle lookup: a read lock on hit; on miss, build the handle under
@@ -121,28 +183,42 @@ where
     K: Copy + Eq + Hash,
     H: Clone,
 {
-    if let Some(hit) = cache
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&key)
-    {
-        return hit.clone();
-    }
-    let mut map = cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = map.get(&key) {
-        return hit.clone();
-    }
-    let handle = build();
-    map.insert(key, handle.clone());
-    handle
+    cached_in(
+        cache,
+        key,
+        |map, key| map.get(key).cloned(),
+        |map, key, handle| {
+            map.insert(key, handle);
+        },
+        build,
+    )
+}
+
+/// Look up a Basic-mode handle without retaining an endpoint address.
+pub(crate) fn cached_aggregated<K, H>(
+    cache: &RwLock<EndpointSeriesCache<K, H>>,
+    key: K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Copy + Eq + Hash,
+    H: Clone,
+{
+    cached_in(
+        cache,
+        key,
+        |cache, key| cache.aggregated.get(key).cloned(),
+        |cache, key, handle| {
+            cache.aggregated.insert(key, handle);
+        },
+        build,
+    )
 }
 
 /// Return the shared handle partition for an endpoint. Active operations keep
 /// this `Arc` after discovery removes the partition from the recorder's index.
-pub(crate) fn endpoint_partition<K, H>(
-    cache: &RwLock<EndpointCache<K, H>>,
+pub(crate) fn endpoint_partition_or_insert<K, H>(
+    cache: &RwLock<EndpointSeriesCache<K, H>>,
     endpoint: &Arc<str>,
 ) -> EndpointPartition<K, H> {
     if let Some(hit) = cache
@@ -164,51 +240,11 @@ pub(crate) fn endpoint_partition<K, H>(
     )
 }
 
-/// Endpoint-aware handle lookup with borrowed `&str` reads and allocation only
-/// when a new endpoint is inserted.
-pub(crate) fn cached_endpoint<K, H>(
-    cache: &RwLock<EndpointCache<K, H>>,
-    detail: MetricsDetail,
-    endpoint: &Arc<str>,
-    key: K,
-    build: impl FnOnce() -> H,
-) -> H
-where
-    K: Copy + Eq + Hash,
-    H: Clone,
-{
-    if detail == MetricsDetail::Endpoints {
-        let partition = endpoint_partition(cache, endpoint);
-        return cached(&partition, key, build);
-    }
-
-    {
-        let cache = cache
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(hit) = cache.aggregated.get(&key) {
-            return hit.clone();
-        }
-    }
-
-    let mut cache = cache
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = cache.aggregated.get(&key) {
-        return hit.clone();
-    }
-    let handle = build();
-    cache.aggregated.insert(key, handle.clone());
-    handle
-}
-
-/// Use a previously bound partition when present, or the recorder's current
-/// shared partition otherwise. A detached partition never re-enters the index.
+/// Use a previously bound partition in Endpoints mode or the aggregated Basic
+/// cache otherwise. A detached partition never re-enters the shared index.
 pub(crate) fn cached_with_partition<K, H>(
-    cache: &RwLock<EndpointCache<K, H>>,
+    cache: &RwLock<EndpointSeriesCache<K, H>>,
     partition: Option<&EndpointPartition<K, H>>,
-    detail: MetricsDetail,
-    endpoint: &Arc<str>,
     key: K,
     build: impl FnOnce() -> H,
 ) -> H
@@ -218,12 +254,12 @@ where
 {
     match partition {
         Some(partition) => cached(partition, key, build),
-        None => cached_endpoint(cache, detail, endpoint, key, build),
+        None => cached_aggregated(cache, key, build),
     }
 }
 
 /// Remove only endpoint-partitioned handles; aggregated Basic handles remain.
-pub(crate) fn remove_endpoint<K, H>(cache: &RwLock<EndpointCache<K, H>>, endpoint: &str) {
+pub(crate) fn remove_endpoint<K, H>(cache: &RwLock<EndpointSeriesCache<K, H>>, endpoint: &str) {
     cache
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -302,7 +302,7 @@ impl ClientBuilder {
 
         let interceptor = MultiInterceptor::new()
             .with_interceptor(AuthGrpcInterceptor::new(db_cred.clone())?)
-            .with_interceptor(MetricsInterceptor::new(Arc::clone(&metrics_backend)));
+            .with_interceptor(MetricsInterceptor::new());
 
         let discovery_connection_manager = DiscoveryConnectionManager::new(
             NoBalancer,

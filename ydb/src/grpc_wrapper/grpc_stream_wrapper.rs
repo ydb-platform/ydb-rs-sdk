@@ -9,29 +9,26 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::client_metrics::{GrpcEndpointMetrics, StreamDirection};
 use crate::grpc_wrapper::metrics_interceptor::parse_grpc_path;
 use crate::grpc_wrapper::raw_errors::{RawError, RawResult};
+use crate::grpc_wrapper::runtime_interceptors::EndpointContext;
 
 /// Unbound stream-message metrics context for one pool entry. Stamped into raw
 /// clients by the connection manager; bound to concrete `service`/`method`
 /// labels at stream creation.
 #[derive(Clone)]
 pub(crate) struct GrpcStreamMetrics {
-    metrics: Arc<dyn GrpcEndpointMetrics>,
-    _endpoint: Arc<str>,
+    endpoint_context: Arc<EndpointContext>,
 }
 
 impl GrpcStreamMetrics {
-    pub(crate) fn new(metrics: Arc<dyn GrpcEndpointMetrics>, endpoint: Arc<str>) -> Self {
-        Self {
-            metrics,
-            _endpoint: endpoint,
-        }
+    pub(crate) fn new(endpoint_context: Arc<EndpointContext>) -> Self {
+        Self { endpoint_context }
     }
 
     /// Bind the context to the same canonical gRPC path used by request metrics.
     pub(crate) fn bind(&self, path: &str) -> GrpcStreamMetricsBound {
         let (service, method) = parse_grpc_path(path);
         GrpcStreamMetricsBound {
-            metrics: Arc::clone(&self.metrics),
+            metrics: Arc::clone(&self.endpoint_context.metrics),
             service,
             method,
         }
@@ -174,9 +171,12 @@ mod tests {
 
     fn metrics_with_recorder() -> (GrpcStreamMetrics, Arc<TestRecorder>) {
         let recorder = Arc::new(TestRecorder::new());
-        let endpoint = Arc::from("host:2135");
-        let metrics = GrpcStreamMetrics::new(recorder.grpc_endpoint(&endpoint), endpoint);
-        (metrics, recorder)
+        let endpoint: Arc<str> = Arc::from("host:2135");
+        let endpoint_context = Arc::new(EndpointContext {
+            metrics: recorder.grpc_endpoint(&endpoint),
+            endpoint,
+        });
+        (GrpcStreamMetrics::new(endpoint_context), recorder)
     }
 
     #[tokio::test]

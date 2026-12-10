@@ -172,7 +172,7 @@ mod metrics_tests {
             "connecting must return to zero after the attempt"
         );
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             1.0,
             "successful connection must count as active"
         );
@@ -199,10 +199,7 @@ mod metrics_tests {
             0.0,
             "connecting must return to zero after the attempt"
         );
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            0.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
         assert_eq!(
             recorder.keys("ydb_grpc_connections").len(),
             1,
@@ -234,7 +231,7 @@ mod metrics_tests {
             "pooled channel reuse must not re-record establishment"
         );
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             1.0,
             "reuse must keep a single active pool entry"
         );
@@ -283,7 +280,7 @@ mod metrics_tests {
             0.0
         );
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             1.0,
             "concurrent callers must share one active pool entry"
         );
@@ -320,10 +317,7 @@ mod metrics_tests {
             0,
             "a cancelled attempt has no establishment result"
         );
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            0.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
     }
 
     #[tokio::test]
@@ -331,14 +325,11 @@ mod metrics_tests {
         let (pool, recorder) = pool_with_recorder::<MockOkConnection>();
         pool.connection(&Uri::from_static("grpc://localhost:7135/path"))
             .await?;
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            1.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
 
         drop(pool);
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             0.0,
             "pool drop must remove its active gauge contribution"
         );
@@ -510,12 +501,11 @@ mod removed_entry_lifetime_tests {
         let server = LiveServer::start().await;
         let recorder = Arc::new(TestRecorder::new());
         let pool = ConnectionPool::<Simple>::new(GrpcOptions::default(), recorder.clone());
-        let (channel, endpoint, metrics) = pool.connection_with_metrics(&server.uri).await?;
+        let connection = pool.connection_with_metrics(&server.uri).await?;
         let channel = InterceptedChannel::new(
-            channel,
-            MultiInterceptor::new().with_interceptor(MetricsInterceptor::new(recorder.clone())),
-            endpoint,
-            metrics,
+            connection.channel,
+            MultiInterceptor::new().with_interceptor(MetricsInterceptor::new()),
+            connection.endpoint_context,
         );
         let mut client = QueryServiceClient::new(channel);
         client
@@ -540,10 +530,7 @@ mod removed_entry_lifetime_tests {
             2,
             "the issued channel must complete new RPCs after pool-entry removal"
         );
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            0.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
         Ok(())
     }
 }

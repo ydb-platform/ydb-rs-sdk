@@ -1,171 +1,268 @@
-//! Canonicalization of caller-supplied query names into `query_name` label values.
+//! Caller-supplied query names and their bounded per-recorder handle cache.
 //!
 //! Names outside `[a-z0-9_]{1,64}` are recorded under `__invalid__`; every
-//! valid name keeps its own series. Resolution is memoized per interned name
-//! id, so the hot path is a read lock and a lookup, like the rest of the
-//! dynamic-series machinery.
+//! valid name keeps its own series. Cache eviction removes only SDK-owned
+//! handles: a later operation registers the name again with its original label.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
-use crate::client_metrics::interning::{intern, resolve};
+use super::dynamic;
 
 /// Fallback `query_name` label value for names outside `[a-z0-9_]{1,64}`.
-pub(crate) const INVALID_QUERY_NAME: &str = "__invalid__";
+const INVALID_QUERY_NAME: &str = "__invalid__";
+/// Maximum valid name length and the logging truncation threshold, in bytes.
+const MAX_QUERY_NAME_BYTES: usize = 64;
+
+/// Internal handle-cache capacity, not a limit on accepted query names.
+pub(crate) const DEFAULT_QUERY_NAME_CACHE_CAPACITY: usize = 1000;
+
+struct QueryNameCacheEntry<H> {
+    sequence: usize,
+    handles: Arc<H>,
+}
+
+struct QueryNameCacheInner<H> {
+    entries: HashMap<Arc<str>, QueryNameCacheEntry<H>>,
+    next_sequence: usize,
+}
+
+/// Bounded per-recorder cache keyed by the canonical query name.
+///
+/// Read hits need only a read lock and do not refresh FIFO order. At capacity,
+/// insertion evicts the oldest entry with an O(capacity) scan. A later operation
+/// builds an evicted valid name again with its original label value; no name is
+/// remapped to an overflow bucket.
+pub(crate) struct QueryNameCache<H> {
+    inner: RwLock<QueryNameCacheInner<H>>,
+    capacity: usize,
+}
+
+impl<H> Default for QueryNameCache<H> {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_QUERY_NAME_CACHE_CAPACITY)
+    }
+}
+
+impl<H> QueryNameCache<H> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: RwLock::new(QueryNameCacheInner {
+                entries: HashMap::new(),
+                next_sequence: 0,
+            }),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(crate) fn get_or_insert(&self, name: &str, build: impl FnOnce() -> Arc<H>) -> Arc<H> {
+        dynamic::cached_in(
+            &self.inner,
+            name,
+            |cache, name| {
+                cache
+                    .entries
+                    .get(*name)
+                    .map(|entry| Arc::clone(&entry.handles))
+            },
+            |cache, name, handles| {
+                if cache.entries.len() >= self.capacity {
+                    // `capacity.max(1)` guarantees a non-empty map at capacity,
+                    // so this fold needs no defensive fallback branch.
+                    let oldest_sequence = cache
+                        .entries
+                        .values()
+                        .fold(usize::MAX, |oldest, entry| oldest.min(entry.sequence));
+                    cache
+                        .entries
+                        .retain(|_, entry| entry.sequence != oldest_sequence);
+                }
+
+                let sequence = cache.next_sequence;
+                cache.next_sequence = cache.next_sequence.wrapping_add(1);
+                cache
+                    .entries
+                    .insert(Arc::from(name), QueryNameCacheEntry { sequence, handles });
+            },
+            build,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, name: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .contains_key(name)
+    }
+}
+
+/// Canonical borrowed label for `name`, warning when a malformed value is collapsed.
+pub(crate) fn canonical_query_name(name: &str) -> &str {
+    if is_valid_query_name(name) {
+        return name;
+    }
+    tracing::warn!(
+        query_name = %query_name_for_log(name),
+        "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`"
+    );
+    INVALID_QUERY_NAME
+}
+
+/// Borrows names at the limit and truncates longer names at a UTF-8 boundary.
+fn query_name_for_log(name: &str) -> Cow<'_, str> {
+    if name.len() <= MAX_QUERY_NAME_BYTES {
+        return Cow::Borrowed(name);
+    }
+    let mut boundary = MAX_QUERY_NAME_BYTES;
+    while !name.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    Cow::Owned(format!("{}…", &name[..boundary]))
+}
 
 /// Whether `name` is a valid `query_name` label value: `[a-z0-9_]{1,64}`.
 fn is_valid_query_name(name: &str) -> bool {
     let len = name.len();
-    (1..=64).contains(&len)
+    (1..=MAX_QUERY_NAME_BYTES).contains(&len)
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// Canonical query-name ids owned by one recorder (stored inside
-/// [`MetricsNames`](super::names::MetricsNames) alongside its dynamic caches).
-///
-/// `resolved` memoizes the canonical (possibly fallback) interned id for every
-/// seen name, so repeated emissions of one query skip validation entirely.
-#[derive(Debug, Default)]
-pub(crate) struct QueryNameRegistry {
-    resolved: RwLock<HashMap<usize, usize>>,
-}
-
-impl QueryNameRegistry {
-    /// Canonical interned id for `name`: the name itself when valid or
-    /// `__invalid__` for a malformed name.
-    ///
-    /// The result feeds both the series cache keys and the `query_name` label
-    /// value ([`resolve`]), so one resolution drives every named series of the
-    /// operation. An invalid name produces one warning per recorder.
-    pub(crate) fn resolve(&self, name: &str) -> usize {
-        let id = intern(name);
-        if let Some(hit) = self
-            .resolved
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&id)
-        {
-            return *hit;
-        }
-
-        let valid = is_valid_query_name(name);
-        let canonical = if valid {
-            id
-        } else {
-            intern(INVALID_QUERY_NAME)
-        };
-        let mut resolved = self
-            .resolved
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(hit) = resolved.get(&id) {
-            return *hit;
-        }
-        if !valid {
-            tracing::warn!(
-                query_name = %name,
-                "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`"
-            );
-        }
-        resolved.insert(id, canonical);
-        canonical
-    }
-
-    /// Label value for a canonical id returned by [`Self::resolve`].
-    pub(crate) fn label_value(canonical: usize) -> String {
-        resolve(canonical)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::client_metrics::backend::NoopMetricsBackend;
+    use crate::client_metrics::{DefaultMetricsRecorder, MetricsRecorder};
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn query_name_cache_evicts_oldest_inserted_entry() {
+        let cache = QueryNameCache::<usize>::with_capacity(2);
+        let builds = AtomicUsize::new(0);
+        let get = |name| {
+            cache.get_or_insert(name, || Arc::new(builds.fetch_add(1, Ordering::SeqCst) + 1))
+        };
+
+        assert_eq!(*get("first"), 1);
+        assert_eq!(*get("second"), 2);
+        assert_eq!(*get("first"), 1, "read hit must reuse the entry");
+        assert_eq!(*get("third"), 3, "first must be evicted despite the hit");
+        assert!(!cache.contains("first"));
+        assert!(cache.contains("second"));
+        assert_eq!(*get("first"), 4, "evicted name must be built again");
+        assert!(
+            !cache.contains("second"),
+            "read hits must not refresh FIFO order"
+        );
+        assert_eq!(cache.len(), 2);
+        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn query_name_cache_concurrent_miss_builds_once() {
+        const THREADS: usize = 8;
+        let cache = Arc::new(QueryNameCache::<usize>::default());
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..THREADS {
+            let cache = Arc::clone(&cache);
+            let barrier = Arc::clone(&barrier);
+            let builds = Arc::clone(&builds);
+            tasks.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.get_or_insert("shared", || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Arc::new(42)
+                })
+            }));
+        }
+        let handles: Vec<_> = tasks
+            .into_iter()
+            .map(|task| task.join().expect("cache thread must finish"))
+            .collect();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(
+            handles
+                .iter()
+                .all(|handle| Arc::ptr_eq(handle, &handles[0]))
+        );
+    }
 
     #[test]
     fn validation_accepts_spec_format() {
         assert!(is_valid_query_name("a"));
         assert!(is_valid_query_name("get_account_balance"));
         assert!(is_valid_query_name("upsert_remains_2"));
-        assert!(is_valid_query_name(&"x".repeat(64)));
+        assert!(is_valid_query_name(&"x".repeat(MAX_QUERY_NAME_BYTES)));
         assert!(!is_valid_query_name(""));
-        assert!(!is_valid_query_name(&"x".repeat(65)));
+        assert!(!is_valid_query_name(&"x".repeat(MAX_QUERY_NAME_BYTES + 1)));
         assert!(!is_valid_query_name("Get-Account"));
         assert!(!is_valid_query_name("with space"));
         assert!(!is_valid_query_name("юникод"));
     }
 
     #[test]
-    fn static_and_owned_names_resolve_to_the_same_id() {
-        let registry = QueryNameRegistry::default();
-        let canonical = registry.resolve("get_account_balance");
-        assert_eq!(
-            QueryNameRegistry::label_value(canonical),
-            "get_account_balance"
-        );
-        assert_eq!(registry.resolve("get_account_balance"), canonical);
-        assert_eq!(
-            registry.resolve(&String::from("get_account_balance")),
-            canonical
-        );
-    }
-
-    #[test]
-    fn every_valid_name_resolves_to_itself() {
-        let registry = QueryNameRegistry::default();
-        for index in 0..600 {
-            let name = format!("query_{index}");
-            let canonical = registry.resolve(&name);
-            assert_eq!(QueryNameRegistry::label_value(canonical), name);
-            assert_eq!(registry.resolve(&name), canonical);
-        }
-    }
-
-    #[test]
-    fn invalid_names_map_to_invalid_bucket() {
-        let registry = QueryNameRegistry::default();
-        let canonical = registry.resolve("Bad-Name");
-        assert_eq!(
-            QueryNameRegistry::label_value(canonical),
-            INVALID_QUERY_NAME
+    fn canonical_query_name_keeps_valid_name() {
+        let owned = String::from("valid_name");
+        assert!(
+            std::ptr::eq(canonical_query_name(&owned), owned.as_str()),
+            "valid-name canonicalization must return the same string slice"
         );
     }
 
     #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+    struct WarningQueryNames(Arc<Mutex<Vec<String>>>);
 
-    impl Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
+    #[derive(Default)]
+    struct QueryNameVisitor(Option<String>);
 
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
+    impl Visit for QueryNameVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            if field.name() == "query_name" {
+                self.0 = Some(format!("{value:?}"));
+            }
         }
     }
 
-    #[test]
-    fn invalid_name_warns_once_per_name() {
-        let registry = QueryNameRegistry::default();
-        let logs = LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(logs.clone())
-            .finish();
+    impl<S> Layer<S> for WarningQueryNames
+    where
+        S: tracing::Subscriber,
+    {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            if event.metadata().level() != &tracing::Level::WARN {
+                return;
+            }
+            let mut visitor = QueryNameVisitor::default();
+            event.record(&mut visitor);
+            if let Some(query_name) = visitor.0 {
+                self.0.lock().unwrap().push(query_name);
+            }
+        }
+    }
+
+    fn warning_query_names(record: impl FnOnce()) -> Vec<String> {
+        let query_names = WarningQueryNames::default();
+        let subscriber = tracing_subscriber::registry().with(query_names.clone());
 
         // tracing-core 0.1.36's JustOne fast path may use another test thread's
         // empty default dispatcher and cache this callsite as uninteresting.
@@ -180,14 +277,85 @@ mod tests {
                 .finish(),
         );
 
-        tracing::subscriber::with_default(subscriber, || {
-            registry.resolve("Bad-Name");
-            registry.resolve("Bad-Name");
-            registry.resolve("Other-Bad-Name");
-            registry.resolve("Other-Bad-Name");
+        tracing::subscriber::with_default(subscriber, record);
+        query_names.0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn invalid_names_share_one_canonical_cache_entry() {
+        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
+        for index in 0..DEFAULT_QUERY_NAME_CACHE_CAPACITY {
+            recorder.query_named_handles(&format!("query_{index}"));
+        }
+        let survivor = recorder.query_named_handles("query_1");
+        assert_eq!(
+            recorder.names.dynamic.query_named.len(),
+            DEFAULT_QUERY_NAME_CACHE_CAPACITY
+        );
+
+        let first_invalid = recorder.query_named_handles("Bad-Name");
+        let second_invalid = recorder.query_named_handles("Other-Bad-Name");
+        assert!(
+            Arc::ptr_eq(&first_invalid, &second_invalid),
+            "all malformed names must share the canonical invalid entry"
+        );
+        assert_eq!(
+            recorder.names.dynamic.query_named.len(),
+            DEFAULT_QUERY_NAME_CACHE_CAPACITY,
+            "malformed names must not grow the cache beyond its capacity"
+        );
+        assert!(
+            Arc::ptr_eq(&survivor, &recorder.query_named_handles("query_1")),
+            "repeated malformed names must not keep evicting valid entries"
+        );
+    }
+
+    #[test]
+    fn invalid_name_warns_on_every_recorder_call() {
+        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
+        let query_names = warning_query_names(|| {
+            recorder.query_named_operation("Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation("Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation("Other-Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation("Other-Bad-Name", true, Duration::from_millis(1));
         });
 
-        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(logs.matches("invalid query name").count(), 2, "{logs}");
+        assert_eq!(
+            query_names,
+            vec!["Bad-Name", "Bad-Name", "Other-Bad-Name", "Other-Bad-Name"],
+            "every malformed named-metric record must warn, including cache hits"
+        );
+    }
+
+    #[test]
+    fn invalid_name_warning_truncates_query_name_at_a_utf8_boundary() {
+        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
+        let name = format!("a{}", "é".repeat(100));
+        assert_eq!(name.len(), 201);
+        assert!(
+            !name.is_char_boundary(MAX_QUERY_NAME_BYTES),
+            "the cut must fall inside a multi-byte character"
+        );
+
+        let query_names = warning_query_names(|| {
+            recorder.query_named_operation(&name, true, Duration::from_millis(1));
+        });
+
+        assert_eq!(query_names, vec![format!("a{}…", "é".repeat(31))]);
+    }
+
+    #[test]
+    fn query_name_for_log_truncates_only_above_the_limit() {
+        let at_limit = "x".repeat(MAX_QUERY_NAME_BYTES);
+        assert_eq!(
+            query_name_for_log(&at_limit),
+            Cow::Borrowed(at_limit.as_str())
+        );
+
+        let over_limit = "x".repeat(MAX_QUERY_NAME_BYTES + 1);
+        assert_eq!(
+            query_name_for_log(&over_limit),
+            Cow::<str>::Owned(format!("{}…", at_limit))
+        );
     }
 }

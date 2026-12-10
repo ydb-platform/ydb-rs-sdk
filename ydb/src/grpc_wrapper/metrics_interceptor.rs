@@ -12,9 +12,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use crate::client_metrics::{GrpcEndpointMetrics, MetricsRecorder};
 use crate::grpc_wrapper::runtime_interceptors::{
-    ChannelResponse, EndpointLabel, GrpcInterceptor, InterceptorError, InterceptorRequest,
+    ChannelResponse, EndpointContext, GrpcInterceptor, InterceptorError, InterceptorRequest,
     InterceptorResult, RequestMetadata,
 };
 
@@ -28,8 +27,7 @@ pub(crate) const COORDINATION_SESSION_PATH: &str =
 /// The guard travels from the channel future into the response body. Dropping
 /// either one before a terminal gRPC status records client-side cancellation.
 struct CallMeta {
-    metrics: Arc<dyn GrpcEndpointMetrics>,
-    _endpoint: Arc<str>,
+    endpoint_context: Arc<EndpointContext>,
     service: Arc<str>,
     method: Arc<str>,
     start: Instant,
@@ -37,15 +35,9 @@ struct CallMeta {
 }
 
 impl CallMeta {
-    fn new(
-        metrics: Arc<dyn GrpcEndpointMetrics>,
-        endpoint: Arc<str>,
-        service: Arc<str>,
-        method: Arc<str>,
-    ) -> Self {
+    fn new(endpoint_context: Arc<EndpointContext>, service: Arc<str>, method: Arc<str>) -> Self {
         Self {
-            metrics,
-            _endpoint: endpoint,
+            endpoint_context,
             service,
             method,
             start: Instant::now(),
@@ -58,7 +50,7 @@ impl CallMeta {
             return;
         }
         self.completed = true;
-        self.metrics.grpc_request(
+        self.endpoint_context.metrics.grpc_request(
             &self.service,
             &self.method,
             code.as_label(),
@@ -112,13 +104,11 @@ impl http_body::Body for MetricsBody {
 }
 
 /// Records gRPC transport metrics for every RPC flowing through the channel.
-pub(crate) struct MetricsInterceptor {
-    recorder: Arc<dyn MetricsRecorder>,
-}
+pub(crate) struct MetricsInterceptor;
 
 impl MetricsInterceptor {
-    pub(crate) fn new(recorder: Arc<dyn MetricsRecorder>) -> Self {
-        Self { recorder }
+    pub(crate) fn new() -> Self {
+        Self
     }
 }
 
@@ -128,19 +118,20 @@ impl GrpcInterceptor for MetricsInterceptor {
         metadata: &mut RequestMetadata,
         mut req: InterceptorRequest,
     ) -> InterceptorResult<InterceptorRequest> {
-        // Move the pool-owned endpoint and its bound handles into CallMeta. The
-        // URI itself is usually path-only in tonic, so the local Arc is only a
-        // non-pool fallback.
-        let (endpoint, metrics) = match req.extensions_mut().remove::<EndpointLabel>() {
-            Some(label) => (label.endpoint, label.metrics),
-            None => {
-                let endpoint = Arc::from(authority_label(req.uri()));
-                let metrics = self.recorder.grpc_endpoint(&endpoint);
-                (endpoint, metrics)
-            }
-        };
+        // Tonic request URIs are path-only. The channel must stamp the pool-owned
+        // endpoint context; constructing an untracked context here would defeat
+        // discovery cleanup.
+        let endpoint_context = req
+            .extensions_mut()
+            .remove::<Arc<EndpointContext>>()
+            .ok_or_else(|| {
+                InterceptorError::internal(format!(
+                    "metrics interceptor requires the channel endpoint context for '{}'",
+                    req.uri().path()
+                ))
+            })?;
         let (service, method) = parse_grpc_path(req.uri().path());
-        *metadata = Some(Box::new(CallMeta::new(metrics, endpoint, service, method)));
+        *metadata = Some(Box::new(CallMeta::new(endpoint_context, service, method)));
         Ok(req)
     }
 
@@ -194,10 +185,6 @@ fn take_call_meta(metadata: &mut RequestMetadata) -> Option<CallMeta> {
     }
     let slot = metadata.take()?;
     slot.downcast::<CallMeta>().ok().map(|meta| *meta)
-}
-
-fn authority_label(uri: &http::Uri) -> &str {
-    uri.authority().map(|a| a.as_str()).unwrap_or("unknown")
 }
 
 macro_rules! define_grpc_codes {
@@ -336,25 +323,34 @@ pub(crate) fn parse_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_metrics::MetricsRecorder;
     use crate::client_metrics::test_recorder::TestRecorder;
-    use crate::grpc_wrapper::runtime_interceptors::MultiInterceptor;
+    use crate::grpc_wrapper::runtime_interceptors::{InterceptedChannel, MultiInterceptor};
     use bytes::Bytes;
     use futures_util::stream;
     use http_body_util::{BodyExt, StreamBody};
+    use tower::Service;
 
     type TestFrame = http_body::Frame<Bytes>;
     type TestFrameResult = Result<TestFrame, tonic::Status>;
 
-    fn interceptor_with_recorder() -> (MultiInterceptor, Arc<TestRecorder>) {
+    fn interceptor_with_recorder() -> (MultiInterceptor, Arc<TestRecorder>, Arc<EndpointContext>) {
         let recorder = Arc::new(TestRecorder::new());
-        let metrics: Arc<dyn MetricsRecorder> = recorder.clone();
-        let interceptor =
-            MultiInterceptor::new().with_interceptor(MetricsInterceptor::new(metrics));
-        (interceptor, recorder)
+        let endpoint: Arc<str> = Arc::from("host:2135");
+        let endpoint_context = Arc::new(EndpointContext {
+            metrics: recorder.grpc_endpoint(&endpoint),
+            endpoint,
+        });
+        let interceptor = MultiInterceptor::new().with_interceptor(MetricsInterceptor::new());
+        (interceptor, recorder, endpoint_context)
     }
 
-    fn fake_request(path: &str, authority: &str) -> InterceptorRequest {
-        http::Request::builder()
+    fn fake_request(
+        path: &str,
+        authority: &str,
+        endpoint: &Arc<EndpointContext>,
+    ) -> InterceptorRequest {
+        let mut request = http::Request::builder()
             .uri(
                 http::Uri::builder()
                     .scheme("http")
@@ -364,7 +360,9 @@ mod tests {
                     .expect("valid test uri"),
             )
             .body(tonic::body::Body::default())
-            .expect("valid test request")
+            .expect("valid test request");
+        request.extensions_mut().insert(Arc::clone(endpoint));
+        request
     }
 
     fn fake_response(headers: &[(&str, &str)]) -> ChannelResponse {
@@ -420,11 +418,15 @@ mod tests {
         status: http::StatusCode,
         frames: Vec<TestFrameResult>,
     ) -> Arc<TestRecorder> {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "host:2135"),
+            fake_request(
+                "/ydb.api.v1.QueryService/ExecuteQuery",
+                "host:2135",
+                &endpoint,
+            ),
         );
         let response = interceptor
             .on_feature_poll_ready(
@@ -439,39 +441,127 @@ mod tests {
     #[test]
     fn on_call_moves_pool_endpoint_arc_out_of_request_extensions() {
         let recorder = Arc::new(TestRecorder::new());
-        let endpoint: Arc<str> = Arc::from("pool-host:2135");
-        let metrics = recorder.grpc_endpoint(&endpoint);
+        let endpoint_label: Arc<str> = Arc::from("pool-host:2135");
+        let metrics = recorder.grpc_endpoint(&endpoint_label);
         let expected_metrics = Arc::clone(&metrics);
-        let interceptor = MetricsInterceptor::new(recorder);
-        let mut request = fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "fallback:2135");
-        request.extensions_mut().insert(EndpointLabel {
-            endpoint: Arc::clone(&endpoint),
+        let endpoint_context = Arc::new(EndpointContext {
+            endpoint: endpoint_label,
             metrics,
         });
+        let interceptor = MetricsInterceptor::new();
+        let request = fake_request(
+            "/ydb.api.v1.QueryService/ExecuteQuery",
+            "fallback:2135",
+            &endpoint_context,
+        );
         let mut metadata: RequestMetadata = None;
 
         let request = interceptor
             .on_call(&mut metadata, request)
             .expect("on_call must pass the request through");
 
-        assert!(request.extensions().get::<EndpointLabel>().is_none());
+        assert!(request.extensions().get::<Arc<EndpointContext>>().is_none());
         let call = metadata
             .as_ref()
             .and_then(|meta| meta.downcast_ref::<CallMeta>())
             .expect("metrics interceptor must store CallMeta");
-        assert!(Arc::ptr_eq(&endpoint, &call._endpoint));
-        assert!(Arc::ptr_eq(&expected_metrics, &call.metrics));
+        assert!(Arc::ptr_eq(&endpoint_context, &call.endpoint_context));
+        assert!(Arc::ptr_eq(
+            &expected_metrics,
+            &call.endpoint_context.metrics
+        ));
+    }
+
+    #[test]
+    fn on_call_without_channel_endpoint_context_is_an_internal_error() {
+        let interceptor = MetricsInterceptor::new();
+        let request = http::Request::builder()
+            .uri("/ydb.api.v1.QueryService/ExecuteQuery")
+            .body(tonic::body::Body::default())
+            .expect("valid test request");
+        let mut metadata: RequestMetadata = None;
+
+        let error = interceptor
+            .on_call(&mut metadata, request)
+            .expect_err("a request without the channel context must be rejected");
+
+        match error {
+            InterceptorError::Internal(message) => assert_eq!(
+                message,
+                "metrics interceptor requires the channel endpoint context for \
+                 '/ydb.api.v1.QueryService/ExecuteQuery'"
+            ),
+            other => panic!("unexpected interceptor error: {other}"),
+        }
+        assert!(metadata.is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureEndpoint {
+        seen: Arc<std::sync::Mutex<Vec<Arc<EndpointContext>>>>,
+    }
+
+    impl GrpcInterceptor for CaptureEndpoint {
+        fn on_call(
+            &self,
+            _metadata: &mut RequestMetadata,
+            mut req: InterceptorRequest,
+        ) -> InterceptorResult<InterceptorRequest> {
+            let endpoint = req
+                .extensions_mut()
+                .remove::<Arc<EndpointContext>>()
+                .expect("the channel must stamp its endpoint context");
+            self.seen.lock().unwrap().push(endpoint);
+            Ok(req)
+        }
+    }
+
+    #[tokio::test]
+    async fn intercepted_channel_stamps_the_same_endpoint_context_on_every_rpc() {
+        let recorder = TestRecorder::new();
+        let endpoint_label: Arc<str> = Arc::from("pool-host:2135");
+        let metrics = recorder.grpc_endpoint(&endpoint_label);
+        let endpoint_context = Arc::new(EndpointContext {
+            endpoint: endpoint_label,
+            metrics,
+        });
+        let capture = CaptureEndpoint::default();
+        let inner = tonic::transport::Endpoint::from_static("http://pool-host:2135").connect_lazy();
+        let mut channel = InterceptedChannel::new(
+            inner,
+            MultiInterceptor::new().with_interceptor(capture.clone()),
+            Arc::clone(&endpoint_context),
+        );
+
+        for _ in 0..2 {
+            std::future::poll_fn(|cx| channel.poll_ready(cx))
+                .await
+                .expect("test channel must become ready");
+            let request = http::Request::builder()
+                .uri("/ydb.api.v1.QueryService/ExecuteQuery")
+                .body(tonic::body::Body::default())
+                .expect("valid test request");
+            drop(channel.call(request));
+        }
+
+        let seen = capture.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|seen| Arc::ptr_eq(&endpoint_context, seen)));
     }
 
     #[tokio::test]
     async fn request_path_and_labels_are_recorded_on_success() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
 
         let mut metadata: RequestMetadata = None;
         let req = interceptor
             .on_call(
                 &mut metadata,
-                fake_request("/ydb.api.v1.TableService/ExecuteQuery", "host:2135"),
+                fake_request(
+                    "/ydb.api.v1.TableService/ExecuteQuery",
+                    "host:2135",
+                    &endpoint,
+                ),
             )
             .expect("on_call must pass the request through");
         assert!(
@@ -541,11 +631,11 @@ mod tests {
 
     #[tokio::test]
     async fn trailers_after_headers_determine_final_error_status() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request(TOPIC_STREAM_READ_PATH, "host:2135"),
+            fake_request(TOPIC_STREAM_READ_PATH, "host:2135", &endpoint),
         );
 
         let response = interceptor
@@ -571,11 +661,11 @@ mod tests {
 
     #[tokio::test]
     async fn body_frame_error_uses_tonic_status_code() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request(TOPIC_STREAM_READ_PATH, "host:2135"),
+            fake_request(TOPIC_STREAM_READ_PATH, "host:2135", &endpoint),
         );
         let response = interceptor
             .on_feature_poll_ready(
@@ -613,11 +703,11 @@ mod tests {
 
     #[tokio::test]
     async fn events_after_terminal_trailers_do_not_record_again() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request(TOPIC_STREAM_READ_PATH, "host:2135"),
+            fake_request(TOPIC_STREAM_READ_PATH, "host:2135", &endpoint),
         );
         let response = interceptor
             .on_feature_poll_ready(
@@ -744,11 +834,15 @@ mod tests {
 
     #[test]
     fn dropping_call_before_response_records_cancelled_once() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "host:2135"),
+            fake_request(
+                "/ydb.api.v1.QueryService/ExecuteQuery",
+                "host:2135",
+                &endpoint,
+            ),
         );
 
         drop(metadata);
@@ -765,11 +859,15 @@ mod tests {
 
     #[test]
     fn dropping_response_body_records_cancelled_once() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.QueryService/ExecuteQuery", "host:2135"),
+            fake_request(
+                "/ydb.api.v1.QueryService/ExecuteQuery",
+                "host:2135",
+                &endpoint,
+            ),
         );
         let response = interceptor
             .on_feature_poll_ready(&mut metadata, Ok(fake_response(&[])))
@@ -790,12 +888,16 @@ mod tests {
 
     #[test]
     fn trailers_only_response_records_grpc_status() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
 
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.TopicService/StreamRead", "host:2135"),
+            fake_request(
+                "/ydb.api.v1.TopicService/StreamRead",
+                "host:2135",
+                &endpoint,
+            ),
         );
         let response = Ok(fake_response(&[("grpc-status", "14")]));
         let _ = interceptor.on_feature_poll_ready(&mut metadata, response);
@@ -818,12 +920,16 @@ mod tests {
 
     #[tokio::test]
     async fn transport_error_records_unavailable_and_error_counter() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
 
         let mut metadata: RequestMetadata = None;
         let _ = interceptor.on_call(
             &mut metadata,
-            fake_request("/ydb.api.v1.DiscoveryService/ListEndpoints", "host:2135"),
+            fake_request(
+                "/ydb.api.v1.DiscoveryService/ListEndpoints",
+                "host:2135",
+                &endpoint,
+            ),
         );
 
         // A real transport error: connecting to a closed local port always fails fast.
@@ -847,10 +953,13 @@ mod tests {
 
     #[test]
     fn unknown_paths_fall_back_to_unknown_labels() {
-        let (interceptor, recorder) = interceptor_with_recorder();
+        let (interceptor, recorder, endpoint) = interceptor_with_recorder();
 
         let mut metadata: RequestMetadata = None;
-        let _ = interceptor.on_call(&mut metadata, fake_request("/weird.service/path", "host:1"));
+        let _ = interceptor.on_call(
+            &mut metadata,
+            fake_request("/weird.service/path", "host:1", &endpoint),
+        );
         let _ = interceptor
             .on_feature_poll_ready(&mut metadata, Ok(fake_response(&[("grpc-status", "0")])));
 

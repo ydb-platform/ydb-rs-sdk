@@ -10,11 +10,10 @@ use tonic::transport::Channel;
 pub(crate) type InterceptorResult<T> = std::result::Result<T, InterceptorError>;
 pub(crate) type InterceptorRequest = http::request::Request<tonic::body::Body>;
 
-/// Endpoint label and bound metric handles of the channel an RPC travels through.
+/// Endpoint context: the original address and bound metric handles of the channel an RPC travels through.
 /// Tonic builds request URIs path-only (the authority lives in the channel), so
 /// interceptors cannot recover the endpoint from `req.uri()`; the channel stamps it.
-#[derive(Clone)]
-pub(crate) struct EndpointLabel {
+pub(crate) struct EndpointContext {
     pub(crate) endpoint: Arc<str>,
     pub(crate) metrics: Arc<dyn crate::client_metrics::GrpcEndpointMetrics>,
 }
@@ -23,22 +22,20 @@ pub(crate) struct EndpointLabel {
 pub(crate) struct InterceptedChannel {
     inner: Channel,
     interceptor: MultiInterceptor,
-    endpoint: Option<EndpointLabel>,
+    endpoint_context: Arc<EndpointContext>,
 }
 
 impl InterceptedChannel {
-    /// Stamps `endpoint` into every request's extensions as [`EndpointLabel`]
-    /// for the interceptors.
+    /// Stamps the pool-owned endpoint context into every request's extensions.
     pub fn new(
         channel: Channel,
         interceptor: MultiInterceptor,
-        endpoint: Arc<str>,
-        metrics: Arc<dyn crate::client_metrics::GrpcEndpointMetrics>,
+        endpoint_context: Arc<EndpointContext>,
     ) -> Self {
         Self {
             inner: channel,
             interceptor,
-            endpoint: Some(EndpointLabel { endpoint, metrics }),
+            endpoint_context,
         }
     }
 }
@@ -55,9 +52,8 @@ impl tower::Service<InterceptorRequest> for InterceptedChannel {
     }
 
     fn call(&mut self, mut req: InterceptorRequest) -> Self::Future {
-        if let Some(endpoint) = &self.endpoint {
-            req.extensions_mut().insert(endpoint.clone());
-        }
+        req.extensions_mut()
+            .insert(Arc::clone(&self.endpoint_context));
         let mut metadata: RequestMetadata = None;
         req = match self.interceptor.on_call(&mut metadata, req) {
             Ok(res) => res,

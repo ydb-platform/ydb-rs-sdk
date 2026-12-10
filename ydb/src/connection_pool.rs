@@ -1,4 +1,5 @@
 use crate::client_metrics::{GrpcConnectionState, GrpcEndpointMetrics, MetricsRecorder};
+use crate::grpc_wrapper::runtime_interceptors::EndpointContext;
 use crate::{GrpcOptions, YdbError, YdbResult};
 use derivative::Derivative;
 use futures_util::FutureExt;
@@ -18,19 +19,20 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::instrument;
 use tracing::trace;
 
-#[derive(Debug, Default)]
-struct EntryMetricState {
-    active: bool,
-    removed: bool,
+#[derive(Debug, Default, PartialEq, Eq)]
+enum EntryMetricState {
+    #[default]
+    Pending,
+    Active,
+    Removed,
 }
 
 #[derive(Derivative)]
 #[derivative(Debug)]
 struct ConnectionEntry<ConnectionT: Connection> {
     connection: OnceCell<ConnectionT>,
-    endpoint: Arc<str>,
     #[derivative(Debug = "ignore")]
-    metrics: Arc<dyn GrpcEndpointMetrics>,
+    endpoint_context: Arc<EndpointContext>,
     metric_state: std::sync::Mutex<EntryMetricState>,
 }
 
@@ -40,20 +42,22 @@ impl<ConnectionT: Connection> ConnectionEntry<ConnectionT> {
         let metrics = recorder.grpc_endpoint(&endpoint);
         Self {
             connection: OnceCell::new(),
-            endpoint,
-            metrics,
+            endpoint_context: Arc::new(EndpointContext { endpoint, metrics }),
             metric_state: std::sync::Mutex::new(EntryMetricState::default()),
         }
     }
 
-    fn activate(&self) -> YdbResult<()> {
-        let mut state = self.metric_state.lock()?;
-        if !state.removed {
-            self.metrics
+    fn activate(&self) {
+        let mut state = self
+            .metric_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *state == EntryMetricState::Pending {
+            self.endpoint_context
+                .metrics
                 .grpc_connections_add(GrpcConnectionState::Active, 1.0);
-            state.active = true;
+            *state = EntryMetricState::Active;
         }
-        Ok(())
     }
 
     fn mark_removed(&self, recorder: &Arc<dyn MetricsRecorder>) {
@@ -62,15 +66,26 @@ impl<ConnectionT: Connection> ConnectionEntry<ConnectionT> {
                 .metric_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.removed = true;
-            std::mem::take(&mut state.active)
+            let active = match *state {
+                EntryMetricState::Removed => return,
+                EntryMetricState::Pending => false,
+                EntryMetricState::Active => true,
+            };
+            *state = EntryMetricState::Removed;
+            active
         };
         if active {
-            self.metrics
+            self.endpoint_context
+                .metrics
                 .grpc_connections_add(GrpcConnectionState::Active, -1.0);
         }
-        recorder.grpc_remove_endpoint(&self.endpoint);
+        recorder.grpc_remove_endpoint(&self.endpoint_context.endpoint);
     }
+}
+
+pub(crate) struct ConnectionWithMetrics {
+    pub(crate) channel: Channel,
+    pub(crate) endpoint_context: Arc<EndpointContext>,
 }
 
 #[derive(Derivative)]
@@ -112,80 +127,78 @@ impl<ConnectionT: Connection> ConnectionPool<ConnectionT> {
     /// the latest successful discovery state.
     pub(crate) fn remove_stale(&self, discovered: &HashSet<Uri>) -> YdbResult<()> {
         let mut connections = self.connections.lock()?;
-        let stale: Vec<Uri> = connections
-            .keys()
-            .filter(|uri| !discovered.contains(*uri))
-            .cloned()
-            .collect();
-        for uri in stale {
-            if let Some(entry) = connections.remove(&uri) {
-                // Keep the pool lock until the old endpoint caches are gone. A
-                // same-address replacement must never have its partitions
-                // removed by the preceding generation's cleanup.
-                entry.mark_removed(&self.metrics);
-            }
+        let previous = std::mem::take(&mut *connections);
+        let (retained, stale): (Vec<_>, Vec<_>) = previous
+            .into_iter()
+            .partition(|(uri, _)| discovered.contains(uri));
+        *connections = retained.into_iter().collect();
+        for (_, entry) in stale {
+            // Keep the pool lock until the old endpoint caches are gone. A
+            // same-address replacement must never have its partitions
+            // removed by the preceding generation's cleanup.
+            entry.mark_removed(&self.metrics);
         }
         Ok(())
     }
 
     #[cfg(test)]
     pub(crate) async fn connection(&self, uri: &Uri) -> YdbResult<Channel> {
-        Ok(self.connection_with_endpoint(uri).await?.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn connection_with_endpoint(
-        &self,
-        uri: &Uri,
-    ) -> YdbResult<(Channel, Arc<str>)> {
-        let (channel, endpoint, _) = self.connection_with_metrics(uri).await?;
-        Ok((channel, endpoint))
+        Ok(self.connection_with_metrics(uri).await?.channel)
     }
 
     #[instrument(name = "ydb.ConnectionPool.GetConnection", skip_all, fields(network.peer.address = uri.host(), network.peer.port = uri.port_u16()), err)]
     pub(crate) async fn connection_with_metrics(
         &self,
         uri: &Uri,
-    ) -> YdbResult<(Channel, Arc<str>, Arc<dyn GrpcEndpointMetrics>)> {
+    ) -> YdbResult<ConnectionWithMetrics> {
         let entry = self
             .connections
             .lock()?
             .entry(uri.to_owned())
             .or_insert_with(|| Arc::new(ConnectionEntry::new(uri, &self.metrics)))
             .clone();
-        let endpoint = Arc::clone(&entry.endpoint);
-        let metrics = Arc::clone(&entry.metrics);
+        let endpoint_context = Arc::clone(&entry.endpoint_context);
 
         // Metrics only cover the task that actually initializes the pool entry.
         // Tasks waiting on the same OnceCell and reuse of an initialized entry
         // emit nothing. With lazy channels the gauge tracks pool entries, not
         // live sockets; `idle` cannot be observed and is not emitted.
         if let Some(conn) = entry.connection.get() {
-            return Ok((conn.channel().await?, endpoint, metrics));
+            return Ok(ConnectionWithMetrics {
+                channel: conn.channel().await?,
+                endpoint_context,
+            });
         }
 
         let conn = entry
             .connection
             .get_or_try_init(|| async {
                 let start = Instant::now();
-                let connecting = ConnectingMetricGuard::new(Arc::clone(&metrics));
+                let connecting = ConnectingMetricGuard::new(Arc::clone(&endpoint_context.metrics));
 
                 match ConnectionT::init(uri.to_owned(), &self.opts).await {
                     Ok(conn) => {
-                        metrics.grpc_connection_establish(true, start.elapsed());
+                        endpoint_context
+                            .metrics
+                            .grpc_connection_establish(true, start.elapsed());
                         drop(connecting);
-                        entry.activate()?;
+                        entry.activate();
                         Ok(conn)
                     }
                     Err(err) => {
-                        metrics.grpc_connection_establish(false, start.elapsed());
+                        endpoint_context
+                            .metrics
+                            .grpc_connection_establish(false, start.elapsed());
                         Err(err)
                     }
                 }
             })
             .await?;
 
-        Ok((conn.channel().await?, endpoint, metrics))
+        Ok(ConnectionWithMetrics {
+            channel: conn.channel().await?,
+            endpoint_context,
+        })
     }
 }
 
@@ -535,11 +548,18 @@ mod tests {
         let pool = ConnectionPool::<Simple>::default();
         let uri: Uri = "grpc://host:2135".parse().unwrap();
 
-        let (_first_channel, first) = pool.connection_with_endpoint(&uri).await?;
-        let (_second_channel, second) = pool.connection_with_endpoint(&uri).await?;
+        let first = pool.connection_with_metrics(&uri).await?;
+        let second = pool.connection_with_metrics(&uri).await?;
 
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.as_ref(), "host:2135");
+        assert!(Arc::ptr_eq(
+            &first.endpoint_context,
+            &second.endpoint_context
+        ));
+        assert!(Arc::ptr_eq(
+            &first.endpoint_context.endpoint,
+            &second.endpoint_context.endpoint
+        ));
+        assert_eq!(first.endpoint_context.endpoint.as_ref(), "host:2135");
         Ok(())
     }
 
@@ -548,76 +568,67 @@ mod tests {
         let recorder = Arc::new(crate::client_metrics::test_recorder::TestRecorder::new());
         let pool = ConnectionPool::<Simple>::new(GrpcOptions::default(), recorder.clone());
         let uri: Uri = "grpc://removed-host:2135".parse().unwrap();
-        let (_channel, _endpoint) = pool.connection_with_endpoint(&uri).await?;
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            1.0
-        );
+        let _connection = pool.connection_with_metrics(&uri).await?;
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
 
         pool.remove_stale(&HashSet::new())?;
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            0.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
         pool.remove_stale(&HashSet::new())?;
         drop(pool);
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             0.0,
             "repeated remove and pool drop must not decrement active twice"
+        );
+        assert_eq!(
+            recorder.removed_endpoints(),
+            vec![Arc::<str>::from("removed-host:2135")],
+            "only the first removal must purge the endpoint"
         );
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_cleanup_finishes_before_same_endpoint_can_be_recreated() -> YdbResult<()> {
+        const PURGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
         let recorder = Arc::new(crate::client_metrics::test_recorder::TestRecorder::new());
         let pool = Arc::new(ConnectionPool::<Simple>::new(
             GrpcOptions::default(),
             recorder.clone(),
         ));
         let uri: Uri = "grpc://rediscovered-host:2135".parse().unwrap();
-        let (_channel, _endpoint) = pool.connection_with_endpoint(&uri).await?;
-        let gate = recorder.block_next_remove();
+        let _connection = pool.connection_with_metrics(&uri).await?;
+        let gate = recorder.pause_next_remove();
 
         let removal = {
             let pool = Arc::clone(&pool);
             tokio::task::spawn_blocking(move || pool.remove_stale(&HashSet::new()))
         };
-        gate.wait_entered();
+        let purge_reached = gate.wait_until_remove_paused(PURGE_TIMEOUT);
+        let purge_holds_pool_lock = purge_reached && pool.connections.try_lock().is_err();
+        gate.resume_remove();
 
-        let mut replacement = {
+        let replacement = {
             let pool = Arc::clone(&pool);
             let uri = uri.clone();
-            tokio::spawn(async move { pool.connection_with_endpoint(&uri).await })
-        };
-        let completed_before_release = match tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            &mut replacement,
-        )
-        .await
-        {
-            Ok(result) => {
-                result.expect("replacement connection task must finish")?;
-                true
-            }
-            Err(_) => false,
+            tokio::spawn(async move { pool.connection_with_metrics(&uri).await })
         };
 
-        gate.release();
         removal.await.expect("removal thread must finish")?;
-        if !completed_before_release {
-            replacement
-                .await
-                .expect("replacement connection task must finish")?;
-        }
-        assert!(
-            !completed_before_release,
-            "a replacement entry must not expose its caches before the old entry is purged"
+        replacement
+            .await
+            .expect("replacement connection task must finish")?;
+        assert!(purge_reached, "stale cleanup must reach the endpoint purge");
+        assert!(purge_holds_pool_lock, "purge must run under the pool lock");
+        assert_eq!(
+            recorder.active_grpc_connections(),
+            1.0,
+            "cleanup and recreation must leave exactly one active entry"
         );
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            1.0
+            recorder.removed_endpoints(),
+            vec![Arc::<str>::from("rediscovered-host:2135")]
         );
         Ok(())
     }
@@ -656,24 +667,21 @@ mod tests {
         let task = {
             let pool = Arc::clone(&pool);
             let uri = uri.clone();
-            tokio::spawn(async move { pool.connection_with_endpoint(&uri).await })
+            tokio::spawn(async move { pool.connection_with_metrics(&uri).await })
         };
 
         init_barriers().0.wait().await;
         pool.remove_stale(&HashSet::new())?;
         init_barriers().1.wait().await;
-        let (_channel, _endpoint) = task.await.expect("connection task must finish")?;
+        let _connection = task.await.expect("connection task must finish")?;
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
+            recorder.active_grpc_connections(),
             0.0,
             "initialization completing after removal must not add active"
         );
 
         drop(pool);
-        assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active"),
-            0.0
-        );
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
         Ok(())
     }
 

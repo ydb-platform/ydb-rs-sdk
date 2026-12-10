@@ -1,10 +1,10 @@
 //! Process-global string interner for dynamic metric label values.
 //!
-//! Dynamic metric series (gRPC transport metrics) carry runtime strings as label
-//! values. The hot path maps every such string to a stable `usize` id (a read
-//! lock plus a hash lookup, no allocation) and uses id tuples as per-recorder
-//! handle cache keys. Interned strings are materialized again only when a
-//! handle is first registered for a label combination.
+//! The gRPC service, method, and fallback status labels use stable `usize` ids
+//! as per-recorder handle-cache keys. The hot path is a read lock plus a hash
+//! lookup without allocation; strings are materialized again only when a handle
+//! is first registered. Endpoint values use their original strings; query-name
+//! keys and labels use the canonical name. Neither enters this interner.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 ///
 /// Lock order: `map` is always acquired before `values` when both are needed,
 /// so the two locks cannot deadlock. Entries are never removed. The table holds
-/// gRPC service, method, fallback status, and query-name label values. Endpoint
-/// strings are owned by connection pool entries instead and are never interned.
+/// gRPC service, method, and fallback status label values. Endpoint strings
+/// are owned by connection pool entries; query names use their bounded cache.
 struct Interner {
     map: RwLock<HashMap<Box<str>, usize>>,
     values: RwLock<Vec<Arc<str>>>,

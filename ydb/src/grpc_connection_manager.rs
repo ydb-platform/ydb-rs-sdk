@@ -77,18 +77,16 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
         new: F,
         uri: &Uri,
     ) -> YdbResult<T> {
-        let (channel, endpoint, metrics) =
-            Box::pin(self.connections_pool.connection_with_metrics(uri)).await?;
+        let connection = Box::pin(self.connections_pool.connection_with_metrics(uri)).await?;
 
         let intercepted_channel = InterceptedChannel::new(
-            channel,
+            connection.channel,
             self.interceptor.clone(),
-            Arc::clone(&endpoint),
-            Arc::clone(&metrics),
+            Arc::clone(&connection.endpoint_context),
         );
         let client = new(intercepted_channel)
             .with_grpc_max_message_size(self.opts.max_message_size)
-            .with_stream_metrics(GrpcStreamMetrics::new(metrics, endpoint));
+            .with_stream_metrics(GrpcStreamMetrics::new(connection.endpoint_context));
         Ok(client)
     }
 

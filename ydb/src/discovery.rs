@@ -503,14 +503,18 @@ mod test {
     use http::Uri;
 
     use crate::GrpcOptions;
+    use crate::YdbError;
     use crate::client_common::{DBCredentials, TokenCache};
     use crate::client_metrics::DefaultMetricsRecorder;
+    use crate::client_metrics::test_recorder::TestRecorder;
+    use crate::connection_pool::{ConnectionPool, Simple};
     use crate::discovery::{Discovery, DiscoverySharedState, DiscoveryState, NodeInfo};
     use crate::errors::YdbResult;
     use crate::grpc_connection_manager::{DiscoveryConnectionManager, NoBalancer};
     use crate::grpc_wrapper::auth::AuthGrpcInterceptor;
     use crate::grpc_wrapper::runtime_interceptors::MultiInterceptor;
     use crate::test_helpers::test_client_builder;
+    use futures_util::{FutureExt, StreamExt};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -552,6 +556,59 @@ mod test {
             "endpoint pessimization deadlocked"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn original_node_uris_keep_pessimized_nodes() {
+        let first = Uri::from_static("grpc://first:2135");
+        let second = Uri::from_static("grpc://second:2135");
+        let mut state = DiscoveryState::new(
+            Instant::now(),
+            vec![
+                NodeInfo::new(first.clone(), String::new()),
+                NodeInfo::new(second.clone(), String::new()),
+            ],
+        );
+        state.pessimize(&second);
+
+        let discovered = state.original_node_uris();
+        assert!(discovered.contains(&first));
+        assert!(discovered.contains(&second));
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_does_not_remove_pool_entries() -> YdbResult<()> {
+        let discovery = discovery_shared_state()?;
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder.clone(),
+        ));
+        let endpoint = Uri::from_static("grpc://localhost:2136");
+        pool.connection_with_metrics(&endpoint).await?;
+        let mut updates = discovery.subscribe();
+
+        discovery
+            .state_sender
+            .send_replace(Some(Err(YdbError::Custom("discovery failed".to_string()))));
+        assert!(
+            updates.next().now_or_never().is_none(),
+            "a failed discovery must not produce a cleanup update"
+        );
+
+        let task = crate::client::spawn_discovery_cleanup(updates, Arc::downgrade(&pool));
+        discovery
+            .state_sender
+            .send_replace(Some(Ok(Arc::new(DiscoveryState::new(
+                Instant::now(),
+                vec![NodeInfo::new(endpoint, String::new())],
+            )))));
+        drop(discovery);
+        task.await.expect("cleanup task must finish");
+
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
+        assert!(recorder.removed_endpoints().is_empty());
         Ok(())
     }
 

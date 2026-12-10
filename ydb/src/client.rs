@@ -215,7 +215,7 @@ impl Client {
     }
 }
 
-fn spawn_discovery_cleanup(
+pub(crate) fn spawn_discovery_cleanup(
     mut updates: futures_util::stream::BoxStream<'static, Arc<DiscoveryState>>,
     pool: std::sync::Weak<ConnectionPool<Simple>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -302,20 +302,6 @@ mod discovery_cleanup_tests {
         ))
     }
 
-    fn active(recorder: &TestRecorder) -> f64 {
-        recorder.gauge_value_with_label("ydb_grpc_connections", "state", "active")
-    }
-
-    async fn wait_active(recorder: &TestRecorder, expected: f64) {
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while active(recorder) != expected {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("discovery cleanup must update active gauge before the deadline");
-    }
-
     #[tokio::test]
     async fn discovery_cleanup_removes_missing_pool_entries() -> YdbResult<()> {
         let recorder = Arc::new(TestRecorder::new());
@@ -325,9 +311,9 @@ mod discovery_cleanup_tests {
         ));
         let first = uri("grpc://first:2135");
         let second = uri("grpc://second:2135");
-        pool.connection_with_endpoint(&first).await?;
-        pool.connection_with_endpoint(&second).await?;
-        assert_eq!(active(&recorder), 2.0);
+        pool.connection_with_metrics(&first).await?;
+        pool.connection_with_metrics(&second).await?;
+        assert_eq!(recorder.active_grpc_connections(), 2.0);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = spawn_discovery_cleanup(
             UnboundedReceiverStream::new(rx).boxed(),
@@ -336,30 +322,17 @@ mod discovery_cleanup_tests {
 
         tx.send(state(&[first]))
             .expect("cleanup task must be running");
-        wait_active(&recorder, 1.0).await;
         drop(tx);
         task.await.expect("cleanup task must finish");
-        drop(pool);
-        assert_eq!(active(&recorder), 0.0);
-        Ok(())
-    }
-
-    #[test]
-    fn original_node_uris_keep_pessimized_nodes() {
-        let first = uri("grpc://first:2135");
-        let second = uri("grpc://second:2135");
-        let mut state = DiscoveryState::new(
-            std::time::Instant::now(),
-            vec![
-                NodeInfo::new(first.clone(), String::new()),
-                NodeInfo::new(second.clone(), String::new()),
-            ],
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
+        assert_eq!(
+            recorder.removed_endpoints(),
+            vec![Arc::<str>::from("second:2135")],
+            "cleanup must purge exactly the endpoint removed from discovery"
         );
-        state.pessimize(&second);
-
-        let discovered = state.original_node_uris();
-        assert!(discovered.contains(&first));
-        assert!(discovered.contains(&second));
+        drop(pool);
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
+        Ok(())
     }
 
     #[tokio::test]
@@ -369,18 +342,20 @@ mod discovery_cleanup_tests {
             GrpcOptions::default(),
             recorder.clone(),
         ));
-        pool.connection_with_endpoint(&uri("grpc://static:2135"))
+        pool.connection_with_metrics(&uri("grpc://static:2135"))
             .await?;
         let task =
             spawn_discovery_cleanup(futures_util::stream::empty().boxed(), Arc::downgrade(&pool));
 
         task.await.expect("empty discovery stream must finish");
-        assert_eq!(active(&recorder), 1.0);
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
         Ok(())
     }
 
     #[tokio::test]
     async fn cleanup_task_does_not_keep_pool_alive() {
+        const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+
         let recorder = Arc::new(TestRecorder::new());
         let pool = Arc::new(ConnectionPool::<Simple>::new(
             GrpcOptions::default(),
@@ -393,7 +368,7 @@ mod discovery_cleanup_tests {
         );
 
         drop(pool);
-        tokio::time::timeout(Duration::from_secs(1), task)
+        tokio::time::timeout(CLEANUP_TIMEOUT, task)
             .await
             .expect("cleanup task must stop after pool drop")
             .expect("cleanup task must not panic");

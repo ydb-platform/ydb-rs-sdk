@@ -5,10 +5,9 @@
 //! without depending on the external `metrics` crate.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::MetricsRecorder;
 use super::backend::{
     Counter, CounterHandle, Gauge, Histogram, HistogramHandle, MetricDescription, MetricLabel,
     MetricsBackend, noop_counter, noop_histogram,
@@ -47,18 +46,42 @@ impl TestKey {
     }
 }
 
+/// State for the one-shot endpoint-removal pause.
+#[derive(Default)]
+struct RemoveGateState {
+    reached: bool,
+    resumed: bool,
+}
+
+/// Coordinates `pause_next_remove` → `wait_until_remove_paused` → `resume_remove`.
+/// An early `resume_remove` is safe: a later pause observes it and continues.
 pub(crate) struct RemoveGate {
-    entered: std::sync::Barrier,
-    release: std::sync::Barrier,
+    state: Mutex<RemoveGateState>,
+    changed: Condvar,
 }
 
 impl RemoveGate {
-    pub(crate) fn wait_entered(&self) {
-        self.entered.wait();
+    pub(crate) fn wait_until_remove_paused(&self, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| !state.reached)
+            .unwrap();
+        state.reached
     }
 
-    pub(crate) fn release(&self) {
-        self.release.wait();
+    pub(crate) fn resume_remove(&self) {
+        self.state.lock().unwrap().resumed = true;
+        self.changed.notify_all();
+    }
+
+    fn pause_remove_until_resumed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.reached = true;
+        self.changed.notify_all();
+        while !state.resumed {
+            state = self.changed.wait(state).unwrap();
+        }
     }
 }
 
@@ -68,6 +91,7 @@ struct Inner {
     /// Insertion order of keys, for label assertions on the latest series.
     order: Mutex<Vec<TestKey>>,
     remove_gate: Mutex<Option<Arc<RemoveGate>>>,
+    removed_endpoints: Mutex<Vec<Arc<str>>>,
 }
 
 impl Inner {
@@ -178,10 +202,12 @@ impl TestRecorder {
         Self::default()
     }
 
-    pub(crate) fn block_next_remove(&self) -> Arc<RemoveGate> {
+    /// Pauses the next endpoint removal once; the returned gate resumes it.
+    /// Call `wait_until_remove_paused`, always call `resume_remove`, then assert.
+    pub(crate) fn pause_next_remove(&self) -> Arc<RemoveGate> {
         let gate = Arc::new(RemoveGate {
-            entered: std::sync::Barrier::new(2),
-            release: std::sync::Barrier::new(2),
+            state: Mutex::new(RemoveGateState::default()),
+            changed: Condvar::new(),
         });
         *self.inner.remove_gate.lock().unwrap() = Some(Arc::clone(&gate));
         gate
@@ -306,6 +332,11 @@ impl TestRecorder {
             .sum()
     }
 
+    /// Sum of active gRPC connection gauges across all endpoints.
+    pub fn active_grpc_connections(&self) -> f64 {
+        self.gauge_value_with_label("ydb_grpc_connections", "state", "active")
+    }
+
     /// Label value of the most recently recorded series of `name`.
     pub fn label_of_last(&self, name: &str, label: &str) -> Option<String> {
         let key = self.last_key(name)?;
@@ -327,131 +358,9 @@ impl TestRecorder {
             .cloned()
             .collect()
     }
-}
 
-fn backend_key(description: &MetricDescription, labels: &[MetricLabel]) -> TestKey {
-    TestKey {
-        name: description.name().to_string(),
-        labels: labels
-            .iter()
-            .map(|label| (label.key().to_string(), label.value().to_string()))
-            .collect(),
-    }
-}
-
-fn owned_key(name: &str, labels: &[(&str, &str)]) -> TestKey {
-    TestKey {
-        name: name.to_string(),
-        labels: labels
-            .iter()
-            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-            .collect(),
-    }
-}
-
-fn labels_contain(key: &TestKey, name: &str, value: &str) -> bool {
-    key.labels
-        .iter()
-        .any(|(key, current)| key == name && current == value)
-}
-
-impl MetricsBackend for TestRecorder {
-    fn register_counter(
-        &self,
-        description: &MetricDescription,
-        labels: &[MetricLabel],
-    ) -> Arc<dyn Counter> {
-        Arc::new(CounterHandleImpl(
-            self.state_for(&backend_key(description, labels)),
-        ))
-    }
-
-    fn register_gauge(
-        &self,
-        description: &MetricDescription,
-        labels: &[MetricLabel],
-    ) -> Arc<dyn Gauge> {
-        Arc::new(GaugeHandleImpl(
-            self.state_for(&backend_key(description, labels)),
-        ))
-    }
-
-    fn register_histogram(
-        &self,
-        description: &MetricDescription,
-        labels: &[MetricLabel],
-    ) -> Arc<dyn Histogram> {
-        Arc::new(HistogramHandleImpl(
-            self.state_for(&backend_key(description, labels)),
-        ))
-    }
-}
-
-impl crate::client_metrics::MetricsRecorder for TestRecorder {
-    fn grpc_endpoint(
-        &self,
-        endpoint: &Arc<str>,
-    ) -> Arc<dyn crate::client_metrics::GrpcEndpointMetrics> {
-        Arc::new(TestGrpcEndpointMetrics {
-            recorder: self.clone(),
-            endpoint: Arc::clone(endpoint),
-        })
-    }
-
-    fn grpc_remove_endpoint(&self, _endpoint: &Arc<str>) {
-        let gate = self.inner.remove_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.wait_entered();
-            gate.release();
-        }
-    }
-
-    fn client_new_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_new_table_client_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_new_query_client_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_new_scheme_client_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_new_topic_client_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_query_row_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_transaction_query_row_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_transaction_exec_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_transaction_commit_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_transaction_rollback_counter(&self) -> &CounterHandle {
-        &self.noop.counter
-    }
-
-    fn client_row_query_time_histogram(&self) -> &HistogramHandle {
-        &self.noop.histogram
-    }
-
-    fn client_transaction_row_query_time_histogram(&self) -> &HistogramHandle {
-        &self.noop.histogram
+    pub(crate) fn removed_endpoints(&self) -> Vec<Arc<str>> {
+        self.inner.removed_endpoints.lock().unwrap().clone()
     }
 
     fn grpc_connections_add(
@@ -531,6 +440,136 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
             ],
             1,
         );
+    }
+}
+
+fn backend_key(description: &MetricDescription, labels: &[MetricLabel]) -> TestKey {
+    TestKey {
+        name: description.name().to_string(),
+        labels: labels
+            .iter()
+            .map(|label| (label.key().to_string(), label.value().to_string()))
+            .collect(),
+    }
+}
+
+fn owned_key(name: &str, labels: &[(&str, &str)]) -> TestKey {
+    TestKey {
+        name: name.to_string(),
+        labels: labels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect(),
+    }
+}
+
+fn labels_contain(key: &TestKey, name: &str, value: &str) -> bool {
+    key.labels
+        .iter()
+        .any(|(key, current)| key == name && current == value)
+}
+
+impl MetricsBackend for TestRecorder {
+    fn register_counter(
+        &self,
+        description: &MetricDescription,
+        labels: &[MetricLabel],
+    ) -> Arc<dyn Counter> {
+        Arc::new(CounterHandleImpl(
+            self.state_for(&backend_key(description, labels)),
+        ))
+    }
+
+    fn register_gauge(
+        &self,
+        description: &MetricDescription,
+        labels: &[MetricLabel],
+    ) -> Arc<dyn Gauge> {
+        Arc::new(GaugeHandleImpl(
+            self.state_for(&backend_key(description, labels)),
+        ))
+    }
+
+    fn register_histogram(
+        &self,
+        description: &MetricDescription,
+        labels: &[MetricLabel],
+    ) -> Arc<dyn Histogram> {
+        Arc::new(HistogramHandleImpl(
+            self.state_for(&backend_key(description, labels)),
+        ))
+    }
+}
+
+impl crate::client_metrics::MetricsRecorder for TestRecorder {
+    fn grpc_endpoint(
+        &self,
+        endpoint: &Arc<str>,
+    ) -> Arc<dyn crate::client_metrics::GrpcEndpointMetrics> {
+        Arc::new(TestGrpcEndpointMetrics {
+            recorder: self.clone(),
+            endpoint: Arc::clone(endpoint),
+        })
+    }
+
+    fn grpc_remove_endpoint(&self, endpoint: &Arc<str>) {
+        self.inner
+            .removed_endpoints
+            .lock()
+            .unwrap()
+            .push(Arc::clone(endpoint));
+        let gate = self.inner.remove_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pause_remove_until_resumed();
+        }
+    }
+
+    fn client_new_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_new_table_client_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_new_query_client_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_new_scheme_client_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_new_topic_client_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_query_row_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_transaction_query_row_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_transaction_exec_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_transaction_commit_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_transaction_rollback_counter(&self) -> &CounterHandle {
+        &self.noop.counter
+    }
+
+    fn client_row_query_time_histogram(&self) -> &HistogramHandle {
+        &self.noop.histogram
+    }
+
+    fn client_transaction_row_query_time_histogram(&self) -> &HistogramHandle {
+        &self.noop.histogram
     }
 
     fn session_pool_gauges(

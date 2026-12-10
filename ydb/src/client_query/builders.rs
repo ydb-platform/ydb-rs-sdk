@@ -177,11 +177,13 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
     /// Use a constant or a small, bounded set of generated names (for example,
     /// one per request handler), matching `[a-z0-9_]{1,64}`. Never use query
     /// text, parameters, identifiers, or other unbounded runtime data. Static
-    /// strings are borrowed without allocation; owned strings are supported.
-    /// The default metrics adapter records malformed names under
-    /// `query_name="__invalid__"` and logs one warning per name without
-    /// interrupting the query. The name is also recorded as the
-    /// `ydb.query.name` span field, so traces correlate with the metric rows.
+    /// strings are borrowed without allocation; owned `String` values are also
+    /// supported. The default metrics adapter records malformed names under
+    /// `query_name="__invalid__"`, shares one bounded-cache entry for all of
+    /// them, and logs one warning for every named-metric record with a malformed
+    /// name (usually two or three per request). Validation never
+    /// interrupts the query. The name is also recorded as the `ydb.query.name` span
+    /// field, so traces correlate with the metric rows.
     /// Calls without a name write only the common series.
     pub fn with_name(mut self, query_name: impl Into<Cow<'static, str>>) -> Self {
         self.opts.query_name = Some(query_name.into());
