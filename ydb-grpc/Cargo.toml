@@ -24,7 +24,7 @@ tonic-prost = { workspace = true }
 [build-dependencies]
 prost-build = { workspace = true }
 tonic-prost-build = { workspace = true }
-walkdir = "2"
+walkdir = { workspace = true }
 
 [features]
 regenerate-sources = []
