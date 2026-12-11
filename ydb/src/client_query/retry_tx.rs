@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::IntoFuture;
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub struct RetryTxBuilder<'a, F, T> {
     options: TransactionOptions,
     timeout: Option<Duration>,
     idempotent: bool,
+    transaction_name: Option<Cow<'static, str>>,
     _phantom: PhantomData<fn() -> T>,
 }
 
@@ -51,6 +53,7 @@ impl<'a, F, T> RetryTxBuilder<'a, F, T> {
             options: TransactionOptions::default(),
             timeout: None,
             idempotent: false,
+            transaction_name: None,
             _phantom: PhantomData,
         }
     }
@@ -86,6 +89,22 @@ impl<'a, F, T> RetryTxBuilder<'a, F, T> {
         self.timeout = Some(timeout);
         self
     }
+
+    /// Set a constant application-chosen name for the whole retried transaction.
+    ///
+    /// The name is recorded as `transaction_name` on transaction metrics and is inherited by
+    /// nested query metrics. It is independent of a nested query's own `query_name`. Use constants
+    /// or a small bounded set of generated names matching `[a-z0-9_]{1,64}`; never use query text,
+    /// parameters, identifiers, or other unbounded runtime data. Static strings are borrowed
+    /// without allocation, and owned `String` values are supported.
+    ///
+    /// The default metrics adapter records malformed names as `transaction_name="__invalid__"`
+    /// without interrupting the transaction. Calls without a name use `transaction_name=""`, so
+    /// named and unnamed series remain compatible with Prometheus recorders.
+    pub fn with_name(mut self, transaction_name: impl Into<Cow<'static, str>>) -> Self {
+        self.transaction_name = Some(transaction_name.into());
+        self
+    }
 }
 
 impl<'a, F, T> IntoFuture for RetryTxBuilder<'a, F, T>
@@ -103,6 +122,7 @@ where
             self.options,
             self.timeout,
             self.idempotent.into(),
+            self.transaction_name,
         ))
     }
 }

@@ -200,6 +200,7 @@ pub(crate) struct TxExecContext {
     /// Absolute deadline from [`QueryClient::retry_tx`] `.timeout()`, propagated to every RPC in the callback.
     pub retry_deadline: Option<Instant>,
     pub metrics_recorder: Arc<dyn MetricsRecorder>,
+    pub transaction_name: Option<Cow<'static, str>>,
 }
 
 impl TxExecContext {
@@ -930,6 +931,7 @@ pub(crate) fn tx_exec_context(
         state: TxState::Active(ActiveTx::new(client, lease)),
         retry_deadline,
         metrics_recorder,
+        transaction_name: None,
     }
 }
 

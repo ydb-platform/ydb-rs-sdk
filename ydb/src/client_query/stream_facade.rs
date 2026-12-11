@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::client_metrics::{MetricsRecorder, QueryOperation};
+use crate::client_metrics::{MetricsRecorder, QueryLabels, QueryOperation};
 use crate::closure;
 use crate::errors::{YdbError, YdbResult};
 use crate::grpc_wrapper::raw_query_service::stream::ExecuteQueryStream;
@@ -36,6 +36,7 @@ fn raw_sets_size(raw_sets: &[RawResultSet]) -> (u64, u64) {
 /// starts the timer; its first terminal outcome consumes this guard exactly once.
 struct StreamTerminalMetrics {
     recorder: Arc<dyn MetricsRecorder>,
+    transaction_name: Option<Cow<'static, str>>,
     query_name: Option<Cow<'static, str>>,
     start: Instant,
     rows: u64,
@@ -51,21 +52,30 @@ impl StreamTerminalMetrics {
     fn record(self, result: Result<(), &YdbError>) {
         let result = result.map_err(Clone::clone);
         let sizes = (self.rows, self.bytes);
+        let labels = QueryLabels::new(self.transaction_name.as_deref(), self.query_name.as_deref());
         record_query_operation(
             &self.recorder,
             QueryOperation::Query,
-            self.query_name.as_deref(),
+            labels,
             self.start,
             &result,
             result.as_ref().ok().map(|_| sizes),
         );
         if result.is_err() {
             // Preserve the existing partial-result accounting on errors and drops.
-            self.recorder
-                .query_operation_result(QueryOperation::Query, self.rows, self.bytes);
-            if let Some(name) = self.query_name.as_deref() {
-                self.recorder
-                    .query_named_operation_result(name, self.rows, self.bytes);
+            self.recorder.query_operation_result(
+                labels.transaction_name,
+                QueryOperation::Query,
+                self.rows,
+                self.bytes,
+            );
+            if let Some(name) = labels.query_name {
+                self.recorder.query_named_operation_result(
+                    labels.transaction_name,
+                    name,
+                    self.rows,
+                    self.bytes,
+                );
             }
         }
     }
@@ -140,6 +150,7 @@ impl<'a> QueryStream<'a> {
             lifecycle: QueryStreamLifecycle::Active(QueryStreamOwner::Client(opened.session)),
             terminal_metrics: Some(StreamTerminalMetrics {
                 recorder,
+                transaction_name: None,
                 query_name,
                 start,
                 rows: 0,
@@ -156,6 +167,7 @@ impl<'a> QueryStream<'a> {
         query_name: Option<Cow<'static, str>>,
         start: Instant,
     ) -> Self {
+        let transaction_name = context.transaction_name.clone();
         Self {
             stream,
             lifecycle: QueryStreamLifecycle::Active(QueryStreamOwner::Tx {
@@ -164,6 +176,7 @@ impl<'a> QueryStream<'a> {
             }),
             terminal_metrics: Some(StreamTerminalMetrics {
                 recorder,
+                transaction_name,
                 query_name,
                 start,
                 rows: 0,

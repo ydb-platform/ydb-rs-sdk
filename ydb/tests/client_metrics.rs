@@ -182,6 +182,7 @@ async fn reserved_metrics_label_keys_rejected_without_registrations() {
         "operation",
         "status_code",
         "query_name",
+        "transaction_name",
     ] {
         let (registry, recorder) = test_recorder();
         let result = ClientBuilder::new_from_connection_string(

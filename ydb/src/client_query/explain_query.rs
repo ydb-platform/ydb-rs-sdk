@@ -135,7 +135,7 @@ impl<'a> IntoFuture for ExplainQueryBuilder<'a> {
             super::builders::record_query_operation(
                 &recorder,
                 crate::client_metrics::QueryOperation::Explain,
-                None,
+                crate::client_metrics::QueryLabels::default(),
                 start,
                 &result,
                 None,

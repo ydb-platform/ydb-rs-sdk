@@ -259,11 +259,20 @@ pub fn counter_label_value_for_series(
 
 /// Sum of a counter over the series carrying `key=value`.
 pub fn counter_value_with_label(registry: &Registry, name: &str, key: &str, value: &str) -> u64 {
+    counter_value_with_labels(registry, name, &[(key, value)])
+}
+
+/// Sum of a counter over the series carrying all requested labels.
+pub fn counter_value_with_labels(registry: &Registry, name: &str, labels: &[(&str, &str)]) -> u64 {
     metric_family(&registry.gather(), name)
         .map(|mf| {
             mf.metric
                 .iter()
-                .filter(|m| has_label(m, key, value))
+                .filter(|metric| {
+                    labels
+                        .iter()
+                        .all(|(key, value)| has_label(metric, key, value))
+                })
                 .map(|m| m.counter.value() as u64)
                 .sum()
         })
@@ -284,11 +293,24 @@ pub fn histogram_sample_count_with_label(
     key: &str,
     value: &str,
 ) -> u64 {
+    histogram_sample_count_with_labels(registry, name, &[(key, value)])
+}
+
+/// Sample count of a histogram over the series carrying all requested labels.
+pub fn histogram_sample_count_with_labels(
+    registry: &Registry,
+    name: &str,
+    labels: &[(&str, &str)],
+) -> u64 {
     metric_family(&registry.gather(), name)
         .map(|mf| {
             mf.metric
                 .iter()
-                .filter(|m| has_label(m, key, value))
+                .filter(|metric| {
+                    labels
+                        .iter()
+                        .all(|(key, value)| has_label(metric, key, value))
+                })
                 .map(|m| m.histogram.sample_count())
                 .sum()
         })

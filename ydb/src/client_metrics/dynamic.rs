@@ -60,16 +60,37 @@ pub(crate) type GrpcConnectionEstablishKey = bool;
 pub(crate) type QueryErrorsKey = (usize, usize);
 pub(crate) type QueryTransactionRetriesKey = usize;
 
-/// All handles owned by one original query-name cache entry. Duration and
+/// All handles owned by one canonical transaction/query-name pair. Duration and
 /// result sizes are registered with the entry; result and status variants are
 /// nested lazy caches with the same eviction lifetime.
 pub(crate) struct QueryNamedHandles {
+    pub(crate) transaction_name: Arc<str>,
     pub(crate) query_name: Arc<str>,
     pub(crate) operations: RwLock<HashMap<usize, CounterHandle>>,
     pub(crate) duration: HistogramHandle,
     pub(crate) errors: RwLock<HashMap<usize, CounterHandle>>,
     pub(crate) result_rows: HistogramHandle,
     pub(crate) result_bytes: HistogramHandle,
+}
+
+/// Common and named query handles inherited by every step of one named transaction.
+pub(crate) struct QueryOperationHandles {
+    pub(crate) transaction_name: Arc<str>,
+    pub(crate) operations_total:
+        [[CounterHandle; super::names::QUERY_RESULT_COUNT]; super::QueryOperation::LABEL_COUNT],
+    pub(crate) duration: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
+    pub(crate) errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
+    pub(crate) result_rows: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
+    pub(crate) result_bytes: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
+    pub(crate) named: super::query_names::QueryNameCache<QueryNamedHandles>,
+}
+
+/// Terminal and retry handles for one canonical transaction name.
+pub(crate) struct QueryTransactionHandles {
+    pub(crate) transaction_name: Arc<str>,
+    pub(crate) transactions_total: [CounterHandle; super::QueryTransactionResult::LABEL_COUNT],
+    pub(crate) duration: HistogramHandle,
+    pub(crate) retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
 }
 
 /// Handles for one gRPC metric family, partitioned by endpoint only in
@@ -140,7 +161,11 @@ pub(crate) struct DynamicCaches {
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
     /// `ydb_query_transaction_retries_total` keyed by interned status code.
     pub(crate) query_tx_retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
-    /// Named query handles keyed by canonical string with bounded FIFO eviction.
+    /// Named transaction handles keyed by canonical string with bounded FIFO eviction.
+    pub(crate) query_transactions: super::query_names::QueryNameCache<QueryTransactionHandles>,
+    /// Transaction-scoped common query handles with nested named-query caches.
+    pub(crate) query_operations: super::query_names::QueryNameCache<QueryOperationHandles>,
+    /// Named query handles outside transactions, keyed by canonical string.
     pub(crate) query_named: super::query_names::QueryNameCache<QueryNamedHandles>,
 }
 

@@ -120,27 +120,31 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   subtracts only its own contribution. `cancelled` means the acquire future was
   dropped before completion. Aborting an attach listener during ordinary session
   cleanup does not emit an attach-stream closure.
-- **Query service:** `ydb_query_operations_total{operation=exec|query_row|query_result_set|query|execute_script|fetch_script_results|explain,result=ok|error}`,
-  `ydb_query_operation_duration_seconds{operation}`,
-  `ydb_query_result_rows{operation}`, `ydb_query_result_bytes{operation}` (not emitted for explain),
-  `ydb_query_errors_total{operation,status_code}` (`CLIENT_ERROR` for client-side shape/conversion failures),
-  `ydb_query_transactions_total{result=commit|rollback|error}`,
-  `ydb_query_transaction_duration_seconds`,
-  `ydb_query_transaction_retries_total{status_code}` (only when the next attempt starts).
+- **Query service:** `ydb_query_operations_total{transaction_name,operation=exec|query_row|query_result_set|query|execute_script|fetch_script_results|explain,result=ok|error}`,
+  `ydb_query_operation_duration_seconds{transaction_name,operation}`,
+  `ydb_query_result_rows{transaction_name,operation}`, `ydb_query_result_bytes{transaction_name,operation}` (not emitted for explain),
+  `ydb_query_errors_total{transaction_name,operation,status_code}` (`CLIENT_ERROR` for client-side shape/conversion failures),
+  `ydb_query_transactions_total{transaction_name,result=commit|rollback|error}`,
+  `ydb_query_transaction_duration_seconds{transaction_name}`,
+  `ydb_query_transaction_retries_total{transaction_name,status_code}` (only when the next attempt starts).
+  `RetryTxBuilder::with_name("transfer")` names the whole transaction; every nested
+  query inherits that value independently of its own query name. Calls outside a
+  named transaction use `transaction_name=""`, keeping one label set per metric
+  name for Prometheus compatibility.
   Stream outcomes, durations, and sizes are recorded once at close, failure, or
   drop; dropping an unclosed stream produces `CANCELLED`.
 - **Named queries** (only for calls carrying `.with_name("...")`, mirrored from
-  the common series): `ydb_query_named_operations_total{query_name,result}`,
-  `ydb_query_named_operation_duration_seconds{query_name}`,
-  `ydb_query_named_errors_total{query_name,status_code}`,
-  `ydb_query_named_result_rows{query_name}`,
-  `ydb_query_named_result_bytes{query_name}`. Use constants or a small, bounded
+  the common series): `ydb_query_named_operations_total{transaction_name,query_name,result}`,
+  `ydb_query_named_operation_duration_seconds{transaction_name,query_name}`,
+  `ydb_query_named_errors_total{transaction_name,query_name,status_code}`,
+  `ydb_query_named_result_rows{transaction_name,query_name}`,
+  `ydb_query_named_result_bytes{transaction_name,query_name}`. Use constants or a small, bounded
   set of generated names (for example, one per request handler), matching
   `[a-z0-9_]{1,64}`. Static strings and owned `String` values are accepted as
   `Cow<'static, str>`. Never use query text, parameters, identifiers, or other
   unbounded runtime data. The default metrics adapter records malformed names
-  under `query_name="__invalid__"` without interrupting the query and logs a
-  one warning for every named-metric record with a malformed name (usually two
+  under `query_name="__invalid__"` without interrupting the query and logs one
+  warning for every named-metric record with a malformed name (usually two
   or three per request). All malformed names share a single
   cache entry (`__invalid__`). Each client keeps at most 1000 query-name handle
   entries in an internal FIFO cache. This is not a name limit or an overflow

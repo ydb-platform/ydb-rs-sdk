@@ -440,7 +440,8 @@ impl ClientBuilder {
     ///
     /// Reserved SDK-owned keys are `driver_name`, `endpoint`, `service`, `method`,
     /// `grpc_code`, `direction`, `state`, `result`, `reason`, `operation`,
-    /// `status_code`, and `query_name`. Use [`ClientBuilder::with_driver_name`]
+    /// `status_code`, `query_name`, and `transaction_name`. Use
+    /// [`ClientBuilder::with_driver_name`]
     /// instead of adding `driver_name` here. Duplicate or reserved keys make
     /// `build()` fail before metric registration.
     pub fn with_metrics_label<K: Into<String>, V: Into<String>>(

@@ -139,8 +139,9 @@ async fn failing_query_tick(client: &ydb::Client) -> YdbResult<()> {
 /// Moves: `ydb_client_transaction_exec_counter`,
 /// `ydb_client_transaction_query_row_counter`,
 /// `ydb_client_transaction_commit_counter`,
-/// `ydb_query_transactions_total{result="commit"}`,
-/// `ydb_query_transaction_duration_seconds`,
+/// `ydb_query_transactions_total{result="commit",transaction_name="transfer"}`,
+/// `ydb_query_transaction_duration_seconds{transaction_name="transfer"}`,
+/// `ydb_query_named_operations_total{transaction_name="transfer",query_name="debit_account"}`,
 /// `ydb_transaction_row_query_time_histogram`.
 async fn retry_tx_commit_tick(client: &ydb::Client) -> YdbResult<()> {
     let qc = client.query_client();
@@ -149,6 +150,7 @@ async fn retry_tx_commit_tick(client: &ydb::Client) -> YdbResult<()> {
             tx.exec(format!(
                 "UPSERT INTO {TABLE} (id, val) VALUES (1, \"committed\")"
             ))
+            .with_name("debit_account")
             .await?;
             let mut row = tx
                 .query_row(format!("SELECT COUNT(*) AS cnt FROM {TABLE}"))
@@ -156,6 +158,7 @@ async fn retry_tx_commit_tick(client: &ydb::Client) -> YdbResult<()> {
             let cnt: Option<u64> = row.remove_field_by_name("cnt")?.try_into()?;
             Ok(cnt.unwrap_or(0))
         }))
+        .with_name("transfer")
         .await?;
     tracing::debug!(count, "retry_tx committed");
     Ok(())

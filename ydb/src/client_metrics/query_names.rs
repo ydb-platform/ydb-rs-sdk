@@ -120,6 +120,18 @@ pub(crate) fn canonical_query_name(name: &str) -> &str {
     INVALID_QUERY_NAME
 }
 
+/// Canonical borrowed label for a transaction name, warning when malformed.
+pub(crate) fn canonical_transaction_name(name: &str) -> &str {
+    if is_valid_query_name(name) {
+        return name;
+    }
+    tracing::warn!(
+        transaction_name = %query_name_for_log(name),
+        "invalid transaction name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`"
+    );
+    INVALID_QUERY_NAME
+}
+
 /// Borrows names at the limit and truncates longer names at a UTF-8 boundary.
 fn query_name_for_log(name: &str) -> Cow<'_, str> {
     if name.len() <= MAX_QUERY_NAME_BYTES {
@@ -285,16 +297,16 @@ mod tests {
     fn invalid_names_share_one_canonical_cache_entry() {
         let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
         for index in 0..DEFAULT_QUERY_NAME_CACHE_CAPACITY {
-            recorder.query_named_handles(&format!("query_{index}"));
+            recorder.query_named_handles(None, &format!("query_{index}"));
         }
-        let survivor = recorder.query_named_handles("query_1");
+        let survivor = recorder.query_named_handles(None, "query_1");
         assert_eq!(
             recorder.names.dynamic.query_named.len(),
             DEFAULT_QUERY_NAME_CACHE_CAPACITY
         );
 
-        let first_invalid = recorder.query_named_handles("Bad-Name");
-        let second_invalid = recorder.query_named_handles("Other-Bad-Name");
+        let first_invalid = recorder.query_named_handles(None, "Bad-Name");
+        let second_invalid = recorder.query_named_handles(None, "Other-Bad-Name");
         assert!(
             Arc::ptr_eq(&first_invalid, &second_invalid),
             "all malformed names must share the canonical invalid entry"
@@ -305,7 +317,7 @@ mod tests {
             "malformed names must not grow the cache beyond its capacity"
         );
         assert!(
-            Arc::ptr_eq(&survivor, &recorder.query_named_handles("query_1")),
+            Arc::ptr_eq(&survivor, &recorder.query_named_handles(None, "query_1")),
             "repeated malformed names must not keep evicting valid entries"
         );
     }
@@ -314,10 +326,10 @@ mod tests {
     fn invalid_name_warns_on_every_recorder_call() {
         let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
         let query_names = warning_query_names(|| {
-            recorder.query_named_operation("Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation("Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation("Other-Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation("Other-Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation(None, "Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation(None, "Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation(None, "Other-Bad-Name", true, Duration::from_millis(1));
+            recorder.query_named_operation(None, "Other-Bad-Name", true, Duration::from_millis(1));
         });
 
         assert_eq!(
@@ -338,7 +350,7 @@ mod tests {
         );
 
         let query_names = warning_query_names(|| {
-            recorder.query_named_operation(&name, true, Duration::from_millis(1));
+            recorder.query_named_operation(None, &name, true, Duration::from_millis(1));
         });
 
         assert_eq!(query_names, vec![format!("a{}…", "é".repeat(31))]);

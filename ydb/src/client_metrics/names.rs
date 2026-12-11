@@ -39,6 +39,14 @@ pub(crate) fn base_labels(
     labels
 }
 
+fn with_transaction_name(mut labels: Vec<MetricLabel>, transaction_name: &str) -> Vec<MetricLabel> {
+    labels.push(MetricLabel::new(
+        "transaction_name",
+        transaction_name.to_string(),
+    ));
+    labels
+}
+
 fn counter(
     backend: &dyn MetricsBackend,
     name: impl Into<Cow<'static, str>>,
@@ -323,11 +331,14 @@ impl MetricsNames {
                         "ydb_query_operations_total",
                         MetricUnit::Count,
                         "ydb query operations by operation and result",
-                        &labeled2(
-                            "operation",
-                            QueryOperation::LABELS[op],
-                            "result",
-                            QUERY_RESULT_LABELS[result],
+                        &with_transaction_name(
+                            labeled2(
+                                "operation",
+                                QueryOperation::LABELS[op],
+                                "result",
+                                QUERY_RESULT_LABELS[result],
+                            ),
+                            "",
                         ),
                     )
                 })
@@ -338,7 +349,7 @@ impl MetricsNames {
                     "ydb_query_operation_duration_seconds",
                     MetricUnit::Seconds,
                     "ydb query operation duration",
-                    &labeled("operation", QueryOperation::LABELS[op]),
+                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
             query_result_rows: std::array::from_fn(|op| {
@@ -347,7 +358,7 @@ impl MetricsNames {
                     "ydb_query_result_rows",
                     MetricUnit::Count,
                     "ydb query result rows",
-                    &labeled("operation", QueryOperation::LABELS[op]),
+                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
             query_result_bytes: std::array::from_fn(|op| {
@@ -356,7 +367,7 @@ impl MetricsNames {
                     "ydb_query_result_bytes",
                     MetricUnit::Bytes,
                     "ydb query approximate result bytes",
-                    &labeled("operation", QueryOperation::LABELS[op]),
+                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
             query_transactions_total: std::array::from_fn(|result| {
@@ -365,7 +376,10 @@ impl MetricsNames {
                     "ydb_query_transactions_total",
                     MetricUnit::Count,
                     "ydb retried transactions by result",
-                    &labeled("result", QueryTransactionResult::LABELS[result]),
+                    &with_transaction_name(
+                        labeled("result", QueryTransactionResult::LABELS[result]),
+                        "",
+                    ),
                 )
             }),
             query_transaction_duration_seconds: histogram(
@@ -373,7 +387,7 @@ impl MetricsNames {
                 "ydb_query_transaction_duration_seconds",
                 MetricUnit::Seconds,
                 "ydb retried transaction duration including all attempts",
-                base,
+                &with_transaction_name(base.to_vec(), ""),
             ),
             dynamic: DynamicCaches::default(),
             base_labels: base.to_vec(),

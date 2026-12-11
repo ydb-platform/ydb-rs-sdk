@@ -116,7 +116,7 @@ impl<'a> IntoFuture for ExecuteScriptBuilder<'a> {
             super::builders::record_query_operation(
                 &recorder,
                 QueryOperation::ExecuteScript,
-                query_name.as_deref(),
+                crate::client_metrics::QueryLabels::new(None, query_name.as_deref()),
                 start,
                 &result,
                 None,
@@ -196,7 +196,7 @@ impl<'a> IntoFuture for FetchScriptResultsBuilder<'a> {
             super::builders::record_query_operation(
                 &recorder,
                 QueryOperation::FetchScriptResults,
-                query_name.as_deref(),
+                crate::client_metrics::QueryLabels::new(None, query_name.as_deref()),
                 start,
                 &result,
                 sizes,

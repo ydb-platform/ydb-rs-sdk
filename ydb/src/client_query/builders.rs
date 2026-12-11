@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::TxMode;
-use crate::client_metrics::{MetricsRecorder, QueryOperation, ydb_status_code_label};
+use crate::client_metrics::{MetricsRecorder, QueryLabels, QueryOperation, ydb_status_code_label};
 use crate::errors::{YdbError, YdbResult};
 use crate::result::{ResultSet, Row};
 use crate::types::Value;
@@ -168,11 +168,11 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
 
     /// Give the call an application-chosen name for the named query metric
     /// rows: in addition to the common `ydb_query_*` series the operation is
-    /// recorded into `ydb_query_named_operations_total{query_name,result}`,
-    /// `ydb_query_named_operation_duration_seconds{query_name}`,
-    /// `ydb_query_named_errors_total{query_name,status_code}` (on failure), and
-    /// `ydb_query_named_result_rows` / `ydb_query_named_result_bytes{query_name}`
-    /// (on success).
+    /// recorded into `ydb_query_named_operations_total{transaction_name,query_name,result}`,
+    /// `ydb_query_named_operation_duration_seconds{transaction_name,query_name}`,
+    /// `ydb_query_named_errors_total{transaction_name,query_name,status_code}` (on failure), and
+    /// `ydb_query_named_result_rows` / `ydb_query_named_result_bytes{transaction_name,query_name}`
+    /// (on success). Calls outside a named transaction use `transaction_name=""`.
     ///
     /// Use a constant or a small, bounded set of generated names (for example,
     /// one per request handler), matching `[a-z0-9_]{1,64}`. Never use query
@@ -236,7 +236,7 @@ impl<'a, S> IntoFuture for CallBuilder<'a, ExecCall, S> {
             record_query_operation(
                 &recorder,
                 QueryOperation::Exec,
-                query_name.as_deref(),
+                query_labels(&self.core, query_name.as_deref()),
                 start,
                 &result,
                 sizes,
@@ -270,7 +270,7 @@ impl<'a, T: FromYdbRow + 'a, S> IntoFuture for CallBuilder<'a, OneRow<T>, S> {
             record_query_operation(
                 &recorder,
                 QueryOperation::QueryRow,
-                query_name.as_deref(),
+                query_labels(&self.core, query_name.as_deref()),
                 start,
                 &result,
                 sizes,
@@ -304,7 +304,7 @@ impl<'a, T: FromYdbRow + 'a, S> IntoFuture for CallBuilder<'a, OptionalRow<T>, S
             record_query_operation(
                 &recorder,
                 QueryOperation::QueryRow,
-                query_name.as_deref(),
+                query_labels(&self.core, query_name.as_deref()),
                 start,
                 &result,
                 sizes,
@@ -332,7 +332,7 @@ impl<'a, S> IntoFuture for CallBuilder<'a, OneResultSet, S> {
             record_query_operation(
                 &recorder,
                 QueryOperation::QueryResultSet,
-                query_name.as_deref(),
+                query_labels(&self.core, query_name.as_deref()),
                 start,
                 &result,
                 sizes,
@@ -366,7 +366,7 @@ impl<'a, S> IntoFuture for CallBuilder<'a, Streamed, S> {
                             record_query_operation(
                                 &recorder,
                                 QueryOperation::Query,
-                                query_name.as_deref(),
+                                QueryLabels::new(None, query_name.as_deref()),
                                 start,
                                 &result,
                                 None,
@@ -376,6 +376,7 @@ impl<'a, S> IntoFuture for CallBuilder<'a, Streamed, S> {
                     }
                 }
                 ExecTarget::Tx(context) => {
+                    let transaction_name = context.transaction_name.clone();
                     let stream =
                         tx_begin_stream(context, self.text, self.params, self.opts, false).await;
                     match stream {
@@ -392,7 +393,10 @@ impl<'a, S> IntoFuture for CallBuilder<'a, Streamed, S> {
                             record_query_operation(
                                 &recorder,
                                 QueryOperation::Query,
-                                query_name.as_deref(),
+                                QueryLabels::new(
+                                    transaction_name.as_deref(),
+                                    query_name.as_deref(),
+                                ),
                                 start,
                                 &result,
                                 None,
@@ -413,6 +417,14 @@ fn target_recorder(core: &ExecTarget<'_>) -> Arc<dyn MetricsRecorder> {
     }
 }
 
+fn query_labels<'a>(core: &'a ExecTarget<'_>, query_name: Option<&'a str>) -> QueryLabels<'a> {
+    let transaction_name = match core {
+        ExecTarget::Client(_) => None,
+        ExecTarget::Tx(context) => context.transaction_name.as_deref(),
+    };
+    QueryLabels::new(transaction_name, query_name)
+}
+
 /// Record one query service operation from the outcome the caller observes:
 /// the `{operation,result}` counter and the duration histogram on any outcome,
 /// the error status on failure, and the result sizes on success. With a query
@@ -420,34 +432,43 @@ fn target_recorder(core: &ExecTarget<'_>) -> Arc<dyn MetricsRecorder> {
 pub(crate) fn record_query_operation<T>(
     recorder: &Arc<dyn MetricsRecorder>,
     operation: QueryOperation,
-    query_name: Option<&str>,
+    labels: QueryLabels<'_>,
     start: Instant,
     result: &YdbResult<T>,
     sizes: Option<(u64, u64)>,
 ) {
+    let transaction_name = labels.transaction_name;
     match result {
         Ok(_) => {
-            recorder.query_operation(operation, true, start.elapsed());
+            recorder.query_operation(transaction_name, operation, true, start.elapsed());
             if let Some((rows, bytes)) = sizes {
-                recorder.query_operation_result(operation, rows, bytes);
+                recorder.query_operation_result(transaction_name, operation, rows, bytes);
             }
         }
         Err(error) => {
-            recorder.query_operation(operation, false, start.elapsed());
-            recorder.query_operation_error(operation, ydb_status_code_label(error));
+            recorder.query_operation(transaction_name, operation, false, start.elapsed());
+            recorder.query_operation_error(
+                transaction_name,
+                operation,
+                ydb_status_code_label(error),
+            );
         }
     }
-    if let Some(name) = query_name {
+    if let Some(name) = labels.query_name {
         match result {
             Ok(_) => {
-                recorder.query_named_operation(name, true, start.elapsed());
+                recorder.query_named_operation(transaction_name, name, true, start.elapsed());
                 if let Some((rows, bytes)) = sizes {
-                    recorder.query_named_operation_result(name, rows, bytes);
+                    recorder.query_named_operation_result(transaction_name, name, rows, bytes);
                 }
             }
             Err(error) => {
-                recorder.query_named_operation(name, false, start.elapsed());
-                recorder.query_named_operation_error(name, ydb_status_code_label(error));
+                recorder.query_named_operation(transaction_name, name, false, start.elapsed());
+                recorder.query_named_operation_error(
+                    transaction_name,
+                    name,
+                    ydb_status_code_label(error),
+                );
             }
         }
     }

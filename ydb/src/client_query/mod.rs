@@ -28,6 +28,7 @@ mod tx_modes_integration_test;
 #[cfg(test)]
 mod concurrent_result_sets_test;
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -356,6 +357,7 @@ impl QueryClient {
         options: TransactionOptions,
         wall_timeout: Option<Duration>,
         idempotency: Idempotency,
+        transaction_name: Option<Cow<'static, str>>,
     ) -> YdbResultWithCustomerErr<T>
     where
         F: RetryTxAttempt<T>,
@@ -374,22 +376,24 @@ impl QueryClient {
                     &client = self,
                     callback,
                     &options,
+                    &transaction_name,
                     &mut previous_retry_error
                 ],
                 async |retry: &RetryState| {
                     if retry.attempt > 0
                         && let Some(error) = previous_retry_error.as_ref()
                     {
-                        client
-                            .ctx
-                            .metrics_recorder
-                            .query_transaction_retry(ydb_status_code_label(error));
+                        client.ctx.metrics_recorder.query_transaction_retry(
+                            transaction_name.as_deref(),
+                            ydb_status_code_label(error),
+                        );
                     }
 
                     let flow = match client
                         .create_tx_attempt(
                             options.clone(),
                             wall_timeout.map(|duration| retry.start_time + duration),
+                            transaction_name.clone(),
                         )
                         .await
                     {
@@ -420,21 +424,27 @@ impl QueryClient {
         let elapsed = start.elapsed();
         match result {
             ControlFlow::Continue(err) => {
-                self.ctx
-                    .metrics_recorder
-                    .query_transaction(QueryTransactionResult::Error, elapsed);
+                self.ctx.metrics_recorder.query_transaction(
+                    transaction_name.as_deref(),
+                    QueryTransactionResult::Error,
+                    elapsed,
+                );
                 Err(err.unwrap_or(YdbError::DeadlineExceeded.into()))
             }
             ControlFlow::Break(TxAttemptTerminal::Error { error, outcome }) => {
-                self.ctx
-                    .metrics_recorder
-                    .query_transaction(outcome, elapsed);
+                self.ctx.metrics_recorder.query_transaction(
+                    transaction_name.as_deref(),
+                    outcome,
+                    elapsed,
+                );
                 Err(error)
             }
             ControlFlow::Break(TxAttemptTerminal::Success(value, outcome)) => {
-                self.ctx
-                    .metrics_recorder
-                    .query_transaction(outcome, elapsed);
+                self.ctx.metrics_recorder.query_transaction(
+                    transaction_name.as_deref(),
+                    outcome,
+                    elapsed,
+                );
                 Ok(value)
             }
         }
@@ -444,6 +454,7 @@ impl QueryClient {
         &self,
         options: TransactionOptions,
         retry_deadline: Option<Instant>,
+        transaction_name: Option<Cow<'static, str>>,
     ) -> YdbResult<Transaction> {
         let lease = self.ctx.session_pool.acquire_explicit().await?;
         let query_client = match self
@@ -456,13 +467,15 @@ impl QueryClient {
             Err(error) => return lease.finish(Err(error)),
         };
 
-        Ok(Transaction::new(
+        let mut transaction = Transaction::new(
             query_client,
             lease,
             options,
             retry_deadline,
             Arc::clone(&self.ctx.metrics_recorder),
-        ))
+        );
+        transaction.ctx.transaction_name = transaction_name;
+        Ok(transaction)
     }
 
     /// Analyze a query's execution plan without running it (`EXEC_MODE_EXPLAIN`).

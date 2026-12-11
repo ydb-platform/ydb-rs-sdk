@@ -282,6 +282,12 @@
           "expr": "sum by (result) (rate(ydb_query_transactions_total{driver_name=\"metrics-example\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (result) (rate(ydb_query_transactions_total{driver_name=\"metrics-example\",transaction_name=\"transfer\"}[$__rate_interval]))",
+          "legendFormat": "transfer / {{result}}",
+          "range": true
         }
       ]
     },
@@ -350,6 +356,12 @@
           "refId": "A",
           "expr": "sum by (query_name, result) (rate(ydb_query_named_operations_total{driver_name=\"metrics-example\"}[$__rate_interval]))",
           "legendFormat": "{{query_name}} / {{result}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (query_name, result) (rate(ydb_query_named_operations_total{driver_name=\"metrics-example\",transaction_name=\"transfer\"}[$__rate_interval]))",
+          "legendFormat": "transfer / {{query_name}} / {{result}}",
           "range": true
         }
       ]

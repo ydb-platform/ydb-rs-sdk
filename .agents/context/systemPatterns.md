@@ -39,6 +39,8 @@ Service clients (`TableClient`, `QueryClient`, …) are lightweight handles clon
 
 After a successful discovery update, a weak pool subscriber removes stale pool entries and all six endpoint-partitioned gRPC caches. Active operations retain detached partitions without reinserting them into the shared cache, so the last SDK reference is released only after pool removal and completion of the remaining context owners. Pool removal decrements the active-entry gauge exactly once; external metric backends may retain already registered series. Independent discovery and balancer subscribers may temporarily recreate a removed address before the next successful update; this is bounded re-creation, not a leak. `MetricsDetail::Basic` aggregates without endpoint labels, while `Endpoints` preserves every original address.
 
+Query metrics use a crate-private borrowed `QueryLabels` context with independent transaction and query names. `RetryTxBuilder::with_name` stores an optional `Cow<'static, str>`; `run_retry_tx` propagates it through every attempt's `TxExecContext`, and stream terminal guards retain owned names for close/error/drop accounting. Unnamed calls use pre-registered handles with `transaction_name=""`; named transactions use bounded per-client FIFO caches containing terminal, common-query, and nested named-query handles. Cached entries retain their canonical strings so eviction and re-registration preserve the original labels; there is no global query/transaction name interner.
+
 ## Table vs Query clients
 
 **By design**, `TableClient` does not run SQL. It covers Table Service RPCs only: schema DDL, describe, `read_rows`, `bulk_upsert` (with automatic retries). All YQL goes through `QueryClient`.
