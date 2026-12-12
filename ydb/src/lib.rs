@@ -143,6 +143,9 @@ pub use client_topic::topicreader::reader_options::{
 pub use client_topic::topicreader::reader_tx::TopicReaderTx;
 // full enum pub types
 pub use client_topic::topicwriter::message::{TopicWriterMessage, TopicWriterMessageBuilder};
+pub use client_topic::topicwriter::message_write_status::{
+    MessageSkipReason, MessageWriteInTxInfo, MessageWriteInfo, MessageWriteStatus,
+};
 // full enum pub types
 pub use client_topic::topicwriter::partitioning::PartitioningStrategy;
 // full enum pub types

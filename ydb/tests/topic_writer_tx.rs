@@ -2,8 +2,9 @@ mod mock_server;
 
 use std::sync::{Arc, Mutex};
 use ydb::{
-    Client, ClientBuilder, PartitioningStrategy, TopicWriterMessage, TopicWriterTxOptionsBuilder,
-    Transaction, YdbResult, closure,
+    Client, ClientBuilder, MessageSkipReason, MessageWriteInfo, MessageWriteStatus,
+    PartitioningStrategy, TopicWriterMessage, TopicWriterTxOptionsBuilder, Transaction, YdbResult,
+    closure,
 };
 use ydb_grpc::ydb_proto::topic::TransactionIdentity;
 use ydb_grpc::ydb_proto::topic::stream_write_message::InitRequest;
@@ -22,7 +23,7 @@ const SESSION_ID: &str = "session-id-xyz";
 const WRITE_SESSION_ID: &str = "write-session-id";
 const PARTITION_ID: i64 = 0;
 const WRONG_ACK_OFFSET: i64 = 42;
-const REGULAR_WRITER_OFFSET: i64 = 0;
+const REGULAR_WRITER_OFFSET: i64 = 75;
 const TEST_MESSAGE_DATA: &[u8] = b"hello tx";
 const PRODUCER_ID: &str = "tx-producer";
 
@@ -251,14 +252,44 @@ async fn regular_writer_sends_no_tx_identity() -> YdbResult<()> {
         .create_writer(TOPIC_PATH.to_string())
         .await?;
 
-    writer.write_with_ack(test_message()).await?;
+    let status = writer.write_with_ack(test_message()).await?;
     writer.stop().await?;
+    assert!(matches!(
+        status,
+        MessageWriteStatus::Written(MessageWriteInfo {
+            offset: REGULAR_WRITER_OFFSET,
+            ..
+        })
+    ));
 
     let identity = captured_tx.lock().unwrap().clone();
     assert!(
         identity.is_none(),
         "regular writer must not set WriteRequest.tx"
     );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn regular_writer_ack_future_reports_already_written() -> YdbResult<()> {
+    let (handler, _, _, _) = AutoReplyHandler::new(AckMode::SkippedAlreadyWritten);
+    let (server, _reply_tx) = MockServer::start(handler).await;
+
+    let client = make_client(&server).await?;
+    let writer = client
+        .topic_client()
+        .create_writer(TOPIC_PATH.to_string())
+        .await?;
+
+    let ack = writer.write_with_ack_future(test_message()).await?;
+    let status = ack.await?;
+    writer.stop().await?;
+    assert!(matches!(
+        status,
+        MessageWriteStatus::Skipped(MessageSkipReason::AlreadyWritten)
+    ));
 
     Ok(())
 }
