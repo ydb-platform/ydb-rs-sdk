@@ -2,30 +2,59 @@ use ydb_grpc::ydb_proto::topic::stream_write_message::write_response;
 
 use crate::{YdbError, YdbResult};
 
+/// Details of a message written to a topic partition.
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 #[derive(Debug)]
 pub struct MessageWriteInfo {
+    /// Offset assigned to the message within the partition.
     pub offset: i64,
 }
 
+/// Reason the server skipped a topic message.
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 #[derive(Debug)]
 pub enum MessageSkipReason {
+    /// The server did not specify a reason.
     Unspecified,
+    /// The server has already seen this sequence number for the producer.
     AlreadyWritten,
+    /// A reason code that this SDK version does not recognize.
     UnknownReasonCode(i32),
 }
 
+/// Details of a topic write accepted as part of a transaction.
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 #[derive(Debug)]
 pub struct MessageWriteInTxInfo {}
 
+/// Acknowledgement returned by [`TopicWriter::write_with_ack`](crate::TopicWriter::write_with_ack)
+/// or by awaiting the future from [`write_with_ack_future`](crate::TopicWriter::write_with_ack_future).
+///
+/// A producer retrying the same message with the same producer ID and sequence
+/// number can distinguish a duplicate from other skipped writes.
+///
+/// ```no_run
+/// use ydb::{MessageSkipReason, MessageWriteStatus, TopicWriter, TopicWriterMessage, YdbResult};
+///
+/// async fn confirmed(writer: &TopicWriter, message: TopicWriterMessage) -> YdbResult<bool> {
+///     let status = writer.write_with_ack(message).await?;
+///     Ok(matches!(
+///         status,
+///         MessageWriteStatus::Written(_)
+///             | MessageWriteStatus::Skipped(MessageSkipReason::AlreadyWritten)
+///     ))
+/// }
+/// ```
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 #[derive(Debug)]
 pub enum MessageWriteStatus {
+    /// The server wrote the message and assigned it an offset.
     Written(MessageWriteInfo),
+    /// The server skipped the write for the given reason.
     Skipped(MessageSkipReason),
+    /// The message becomes visible only after the transaction commits.
     WrittenInTx(MessageWriteInTxInfo),
+    /// The acknowledgement contained no recognized write status.
     Unknown,
 }
 
