@@ -83,6 +83,7 @@ fn unit(unit: MetricUnit) -> Option<metrics::Unit> {
         MetricUnit::Count => Some(metrics::Unit::Count),
         MetricUnit::Seconds => Some(metrics::Unit::Seconds),
         MetricUnit::Bytes => Some(metrics::Unit::Bytes),
+        #[cfg(not(feature = "force-exhaustive-all"))]
         _ => panic!("unsupported metric unit in the test backend"),
     }
 }
