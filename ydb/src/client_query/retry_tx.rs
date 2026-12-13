@@ -99,8 +99,11 @@ impl<'a, F, T> RetryTxBuilder<'a, F, T> {
     /// without allocation, and owned `String` values are supported.
     ///
     /// The default metrics adapter records malformed names as `transaction_name="__invalid__"`
-    /// without interrupting the transaction. Calls without a name use `transaction_name=""`, so
-    /// named and unnamed series remain compatible with Prometheus recorders.
+    /// without interrupting the transaction and logs one warning for every metric record carrying
+    /// a malformed name. Each name owns four terminal metric series and adds five common-query
+    /// series for each operation when that operation is first recorded inside the transaction.
+    /// Calls without a name use `transaction_name=""`, so named and unnamed series remain
+    /// compatible with Prometheus recorders.
     pub fn with_name(mut self, transaction_name: impl Into<Cow<'static, str>>) -> Self {
         self.transaction_name = Some(transaction_name.into());
         self

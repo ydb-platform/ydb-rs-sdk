@@ -209,6 +209,34 @@ fn metric_family<'a>(gathered: &'a [MetricFamily], name: &str) -> Option<&'a Met
     gathered.iter().find(|mf| mf.name() == name)
 }
 
+/// HELP text of a registered metric family.
+pub fn metric_help(registry: &Registry, name: &str) -> String {
+    metric_family(&registry.gather(), name)
+        .unwrap_or_else(|| panic!("metric family {name} must be registered"))
+        .help()
+        .to_string()
+}
+
+/// Every series of a family must have the same label keys, ignoring their order.
+pub fn assert_uniform_label_keys(registry: &Registry, name: &str) {
+    let gathered = registry.gather();
+    let family = metric_family(&gathered, name)
+        .unwrap_or_else(|| panic!("metric family {name} must be registered"));
+    let mut expected: Option<Vec<&str>> = None;
+    for metric in &family.metric {
+        let mut keys: Vec<&str> = metric.label.iter().map(|label| label.name()).collect();
+        keys.sort_unstable();
+        if let Some(expected) = &expected {
+            assert_eq!(
+                &keys, expected,
+                "metric family {name} has inconsistent labels"
+            );
+        } else {
+            expected = Some(keys);
+        }
+    }
+}
+
 fn has_label(metric: &prometheus::proto::Metric, key: &str, value: &str) -> bool {
     metric
         .label

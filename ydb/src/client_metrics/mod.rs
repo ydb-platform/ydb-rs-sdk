@@ -448,6 +448,7 @@ pub(crate) trait MetricsRecorder: Send + Sync {
     }
 
     /// Record the status of a failed query service operation.
+    /// Called right after [`Self::query_operation`] for the same operation.
     fn query_operation_error(
         &self,
         _transaction_name: Option<&str>,
@@ -586,7 +587,7 @@ impl DefaultMetricsRecorder {
                     self.names.counter(
                         "ydb_query_transactions_total",
                         MetricUnit::Count,
-                        "ydb query transaction outcomes",
+                        names::QUERY_TRANSACTIONS_TOTAL_DESCRIPTION,
                         &labels(vec![MetricLabel::new(
                             "result",
                             QueryTransactionResult::LABELS[index],
@@ -596,7 +597,7 @@ impl DefaultMetricsRecorder {
                 let duration = self.names.histogram(
                     "ydb_query_transaction_duration_seconds",
                     MetricUnit::Seconds,
-                    "ydb query transaction duration including retries",
+                    names::QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
                     &labels(Vec::new()),
                 );
                 Arc::new(dynamic::QueryTransactionHandles {
@@ -617,76 +618,68 @@ impl DefaultMetricsRecorder {
             .dynamic
             .query_operations
             .get_or_insert(canonical, || {
-                let labels = |dynamic| self.transaction_name_labels(canonical, dynamic);
-                let operation_labels = |operation, mut dynamic: Vec<MetricLabel>| {
-                    dynamic.insert(
-                        0,
-                        MetricLabel::new("operation", QueryOperation::LABELS[operation]),
-                    );
-                    labels(dynamic)
-                };
-                let operations_total = std::array::from_fn(|operation| {
-                    std::array::from_fn(|result| {
-                        self.names.counter(
-                            "ydb_query_operations_total",
-                            MetricUnit::Count,
-                            "ydb query operations by operation and result",
-                            &operation_labels(
-                                operation,
-                                vec![MetricLabel::new(
-                                    "result",
-                                    names::QUERY_RESULT_LABELS[result],
-                                )],
-                            ),
-                        )
-                    })
-                });
-                let duration = std::array::from_fn(|operation| {
-                    self.names.histogram(
-                        "ydb_query_operation_duration_seconds",
-                        MetricUnit::Seconds,
-                        "ydb query operation duration",
-                        &operation_labels(operation, Vec::new()),
-                    )
-                });
-                let result_rows = std::array::from_fn(|operation| {
-                    self.names.histogram(
-                        "ydb_query_result_rows",
-                        MetricUnit::Count,
-                        "ydb query result rows",
-                        &operation_labels(operation, Vec::new()),
-                    )
-                });
-                let result_bytes = std::array::from_fn(|operation| {
-                    self.names.histogram(
-                        "ydb_query_result_bytes",
-                        MetricUnit::Bytes,
-                        "ydb query approximate result bytes",
-                        &operation_labels(operation, Vec::new()),
-                    )
-                });
                 Arc::new(dynamic::QueryOperationHandles {
                     transaction_name: Arc::from(canonical),
-                    operations_total,
-                    duration,
+                    operations: Default::default(),
                     errors: Default::default(),
-                    result_rows,
-                    result_bytes,
                     named: Default::default(),
                 })
             })
     }
 
+    fn query_operation_series(
+        &self,
+        handles: &dynamic::QueryOperationHandles,
+        operation: QueryOperation,
+    ) -> Arc<dynamic::QueryOperationSeries> {
+        dynamic::cached(&handles.operations, operation.index(), || {
+            let labels = |mut dynamic: Vec<MetricLabel>| {
+                dynamic.insert(
+                    0,
+                    MetricLabel::new("operation", QueryOperation::LABELS[operation.index()]),
+                );
+                self.transaction_name_labels(&handles.transaction_name, dynamic)
+            };
+            Arc::new(dynamic::QueryOperationSeries {
+                operations_total: std::array::from_fn(|result| {
+                    self.names.counter(
+                        "ydb_query_operations_total",
+                        MetricUnit::Count,
+                        names::QUERY_OPERATIONS_TOTAL_DESCRIPTION,
+                        &labels(vec![MetricLabel::new(
+                            "result",
+                            names::QUERY_RESULT_LABELS[result],
+                        )]),
+                    )
+                }),
+                duration: self.names.histogram(
+                    "ydb_query_operation_duration_seconds",
+                    MetricUnit::Seconds,
+                    names::QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+                result_rows: self.names.histogram(
+                    "ydb_query_result_rows",
+                    MetricUnit::Count,
+                    names::QUERY_RESULT_ROWS_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+                result_bytes: self.names.histogram(
+                    "ydb_query_result_bytes",
+                    MetricUnit::Bytes,
+                    names::QUERY_RESULT_BYTES_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+            })
+        })
+    }
+
     fn transaction_name_labels(
         &self,
         transaction_name: &str,
-        mut dynamic: Vec<MetricLabel>,
+        dynamic: Vec<MetricLabel>,
     ) -> Vec<MetricLabel> {
-        dynamic.insert(
-            0,
-            MetricLabel::new("transaction_name", transaction_name.to_string()),
-        );
-        self.names.dynamic_labels(dynamic)
+        names::with_transaction_name(self.names.dynamic_labels(dynamic), transaction_name)
     }
 
     fn query_named_handles(
@@ -705,19 +698,19 @@ impl DefaultMetricsRecorder {
             let duration = self.names.histogram(
                 "ydb_query_named_operation_duration_seconds",
                 MetricUnit::Seconds,
-                "ydb named query operation duration",
+                names::QUERY_NAMED_OPERATION_DURATION_SECONDS_DESCRIPTION,
                 &labels(),
             );
             let result_rows = self.names.histogram(
                 "ydb_query_named_result_rows",
                 MetricUnit::Count,
-                "ydb named query result rows",
+                names::QUERY_NAMED_RESULT_ROWS_DESCRIPTION,
                 &labels(),
             );
             let result_bytes = self.names.histogram(
                 "ydb_query_named_result_bytes",
                 MetricUnit::Bytes,
-                "ydb named query approximate result bytes",
+                names::QUERY_NAMED_RESULT_BYTES_DESCRIPTION,
                 &labels(),
             );
             Arc::new(dynamic::QueryNamedHandles {
@@ -887,8 +880,9 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     ) {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_operation_handles(transaction_name);
-            handles.operations_total[operation.index()][usize::from(!ok)].increment(1);
-            handles.duration[operation.index()].record(duration.as_secs_f64());
+            let series = self.query_operation_series(&handles, operation);
+            series.operations_total[usize::from(!ok)].increment(1);
+            series.duration.record(duration.as_secs_f64());
             return;
         }
 
@@ -917,7 +911,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
                 self.names.counter(
                     "ydb_query_errors_total",
                     MetricUnit::Count,
-                    "ydb query errors by operation and status",
+                    names::QUERY_ERRORS_TOTAL_DESCRIPTION,
                     &labels,
                 )
             })
@@ -939,7 +933,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
                 self.names.counter(
                     "ydb_query_errors_total",
                     MetricUnit::Count,
-                    "ydb query errors by operation and status",
+                    names::QUERY_ERRORS_TOTAL_DESCRIPTION,
                     &labels,
                 )
             },
@@ -956,8 +950,9 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     ) {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_operation_handles(transaction_name);
-            handles.result_rows[operation.index()].record(rows as f64);
-            handles.result_bytes[operation.index()].record(bytes as f64);
+            let series = self.query_operation_series(&handles, operation);
+            series.result_rows.record(rows as f64);
+            series.result_bytes.record(bytes as f64);
             return;
         }
 
@@ -996,7 +991,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
                 self.names.counter(
                     "ydb_query_transaction_retries_total",
                     MetricUnit::Count,
-                    "ydb query transaction retryable errors by status",
+                    names::QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION,
                     &labels,
                 )
             })
@@ -1012,7 +1007,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
             self.names.counter(
                 "ydb_query_transaction_retries_total",
                 MetricUnit::Count,
-                "ydb query transaction retryable errors by status",
+                names::QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION,
                 &labels,
             )
         })
@@ -1040,7 +1035,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
             self.names.counter(
                 "ydb_query_named_operations_total",
                 MetricUnit::Count,
-                "ydb named query operations by result",
+                names::QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION,
                 &labels,
             )
         })
@@ -1065,7 +1060,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
             self.names.counter(
                 "ydb_query_named_errors_total",
                 MetricUnit::Count,
-                "ydb named query errors by status",
+                names::QUERY_NAMED_ERRORS_TOTAL_DESCRIPTION,
                 &labels,
             )
         })
@@ -1351,6 +1346,92 @@ mod tests {
             self.push(description, labels);
             backend::noop_histogram()
         }
+    }
+
+    #[test]
+    fn named_and_unnamed_rows_share_metadata_and_label_keys() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
+
+        recorder.query_operation_error(None, QueryOperation::Exec, "ABORTED");
+        recorder.query_transaction_retry(None, "ABORTED");
+        recorder.query_named_operation(None, "step", true, Duration::from_millis(1));
+        recorder.query_named_operation_error(None, "step", "ABORTED");
+        recorder.query_operation(
+            Some("transfer"),
+            QueryOperation::Exec,
+            true,
+            Duration::from_millis(1),
+        );
+        recorder.query_operation_error(Some("transfer"), QueryOperation::Exec, "ABORTED");
+        recorder.query_transaction(
+            Some("transfer"),
+            QueryTransactionResult::Commit,
+            Duration::from_millis(1),
+        );
+        recorder.query_transaction_retry(Some("transfer"), "ABORTED");
+        recorder.query_named_operation(Some("transfer"), "step", true, Duration::from_millis(1));
+        recorder.query_named_operation_error(Some("transfer"), "step", "ABORTED");
+
+        let registered = capture.registered();
+        let mut mismatches = Vec::new();
+        for name in [
+            "ydb_query_operations_total",
+            "ydb_query_operation_duration_seconds",
+            "ydb_query_result_rows",
+            "ydb_query_result_bytes",
+            "ydb_query_transactions_total",
+            "ydb_query_transaction_duration_seconds",
+            "ydb_query_errors_total",
+            "ydb_query_transaction_retries_total",
+            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_duration_seconds",
+            "ydb_query_named_errors_total",
+            "ydb_query_named_result_rows",
+            "ydb_query_named_result_bytes",
+        ] {
+            let find = |transaction_name: &str| {
+                registered
+                    .iter()
+                    .find(|metric| {
+                        metric.name == name
+                            && metric.labels.iter().any(|(key, value)| {
+                                key == "transaction_name" && value == transaction_name
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("missing {name} row for {transaction_name:?}"))
+            };
+            let unnamed = find("");
+            let named = find("transfer");
+            let keys = |metric: &CapturedMetric| {
+                metric
+                    .labels
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()
+            };
+            if unnamed.unit != named.unit {
+                mismatches.push(format!(
+                    "{name}: unit {:?} != {:?}",
+                    unnamed.unit, named.unit
+                ));
+            }
+            if unnamed.description != named.description {
+                mismatches.push(format!(
+                    "{name}: description {:?} != {:?}",
+                    unnamed.description, named.description
+                ));
+            }
+            if keys(unnamed) != keys(named) {
+                mismatches.push(format!(
+                    "{name}: label keys {:?} != {:?}",
+                    keys(unnamed),
+                    keys(named)
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
     #[test]
@@ -2415,6 +2496,77 @@ mod tests {
     }
 
     #[test]
+    fn named_transaction_registers_series_only_for_recorded_operations() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
+        let transaction_metrics = || {
+            capture
+                .registered()
+                .into_iter()
+                .filter(|metric| {
+                    metric
+                        .labels
+                        .iter()
+                        .any(|(key, value)| key == "transaction_name" && value == "transfer")
+                })
+                .collect::<Vec<_>>()
+        };
+
+        recorder.query_transaction(
+            Some("transfer"),
+            QueryTransactionResult::Commit,
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            transaction_metrics().len(),
+            4,
+            "a transaction name must register only its three outcomes and duration"
+        );
+
+        recorder.query_operation(
+            Some("transfer"),
+            QueryOperation::Exec,
+            true,
+            Duration::from_millis(1),
+        );
+        let registered = transaction_metrics();
+        assert_eq!(
+            registered.len(),
+            9,
+            "the first exec must add exactly two outcome counters and three histograms"
+        );
+        let operation_metrics = registered
+            .iter()
+            .filter(|metric| metric.labels.iter().any(|(key, _)| key == "operation"))
+            .collect::<Vec<_>>();
+        assert_eq!(operation_metrics.len(), 5);
+        assert!(operation_metrics.iter().all(|metric| {
+            metric.labels.iter().any(|(key, value)| {
+                key == "operation" && value == QueryOperation::LABELS[QueryOperation::Exec.index()]
+            })
+        }));
+
+        recorder.query_operation_result(Some("transfer"), QueryOperation::Exec, 1, 1);
+        assert_eq!(
+            transaction_metrics().len(),
+            9,
+            "recording sizes must reuse the five existing operation series"
+        );
+        for operation in [
+            QueryOperation::ExecuteScript,
+            QueryOperation::FetchScriptResults,
+            QueryOperation::Explain,
+        ] {
+            assert!(transaction_metrics().iter().all(|metric| {
+                !metric.labels.iter().any(|(key, value)| {
+                    key == "operation" && value == QueryOperation::LABELS[operation.index()]
+                })
+            }));
+        }
+    }
+
+    #[test]
     fn evicted_transaction_name_reregisters_all_original_labels() {
         let capture = Arc::new(CaptureRecorder::default());
         let recorder =
@@ -2469,8 +2621,8 @@ mod tests {
         );
         assert_eq!(
             capture.count("ydb_query_operation_duration_seconds"),
-            operation_durations + QueryOperation::LABEL_COUNT,
-            "every operation duration handle must be restored with the transaction"
+            operation_durations + 1,
+            "only the recorded operation must be restored with the transaction"
         );
         assert_eq!(
             capture.label_of_last("ydb_query_operation_duration_seconds", "transaction_name"),

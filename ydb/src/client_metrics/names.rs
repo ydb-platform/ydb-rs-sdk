@@ -14,6 +14,40 @@ use crate::client_metrics::{
 
 const DEFAULT_DRIVER_NAME: &str = "main";
 
+/// HELP text for `ydb_query_operations_total`.
+pub(crate) const QUERY_OPERATIONS_TOTAL_DESCRIPTION: &str =
+    "ydb query operations by operation and result";
+/// HELP text for `ydb_query_operation_duration_seconds`.
+pub(crate) const QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION: &str =
+    "ydb query operation duration";
+/// HELP text for `ydb_query_result_rows`.
+pub(crate) const QUERY_RESULT_ROWS_DESCRIPTION: &str = "ydb query result rows";
+/// HELP text for `ydb_query_result_bytes`.
+pub(crate) const QUERY_RESULT_BYTES_DESCRIPTION: &str = "ydb query approximate result bytes";
+/// HELP text for `ydb_query_transactions_total`.
+pub(crate) const QUERY_TRANSACTIONS_TOTAL_DESCRIPTION: &str = "ydb retried transactions by result";
+/// HELP text for `ydb_query_transaction_duration_seconds`.
+pub(crate) const QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION: &str =
+    "ydb retried transaction duration including all attempts";
+/// HELP text for `ydb_query_errors_total`.
+pub(crate) const QUERY_ERRORS_TOTAL_DESCRIPTION: &str = "ydb query errors by operation and status";
+/// HELP text for `ydb_query_transaction_retries_total`.
+pub(crate) const QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION: &str =
+    "ydb query transaction retryable errors by status";
+/// HELP text for `ydb_query_named_operations_total`.
+pub(crate) const QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION: &str =
+    "ydb named query operations by result";
+/// HELP text for `ydb_query_named_operation_duration_seconds`.
+pub(crate) const QUERY_NAMED_OPERATION_DURATION_SECONDS_DESCRIPTION: &str =
+    "ydb named query operation duration";
+/// HELP text for `ydb_query_named_errors_total`.
+pub(crate) const QUERY_NAMED_ERRORS_TOTAL_DESCRIPTION: &str = "ydb named query errors by status";
+/// HELP text for `ydb_query_named_result_rows`.
+pub(crate) const QUERY_NAMED_RESULT_ROWS_DESCRIPTION: &str = "ydb named query result rows";
+/// HELP text for `ydb_query_named_result_bytes`.
+pub(crate) const QUERY_NAMED_RESULT_BYTES_DESCRIPTION: &str =
+    "ydb named query approximate result bytes";
+
 /// Number of `result` label values for `ydb_query_operations_total`; sizes its
 /// per-operation handle arrays. Indexed by `usize::from(!ok)`.
 pub(crate) const QUERY_RESULT_COUNT: usize = 2;
@@ -39,7 +73,11 @@ pub(crate) fn base_labels(
     labels
 }
 
-fn with_transaction_name(mut labels: Vec<MetricLabel>, transaction_name: &str) -> Vec<MetricLabel> {
+/// Append `transaction_name` after the static and operation-specific labels.
+pub(crate) fn with_transaction_name(
+    mut labels: Vec<MetricLabel>,
+    transaction_name: &str,
+) -> Vec<MetricLabel> {
     labels.push(MetricLabel::new(
         "transaction_name",
         transaction_name.to_string(),
@@ -330,7 +368,7 @@ impl MetricsNames {
                         backend_ref,
                         "ydb_query_operations_total",
                         MetricUnit::Count,
-                        "ydb query operations by operation and result",
+                        QUERY_OPERATIONS_TOTAL_DESCRIPTION,
                         &with_transaction_name(
                             labeled2(
                                 "operation",
@@ -348,7 +386,7 @@ impl MetricsNames {
                     backend_ref,
                     "ydb_query_operation_duration_seconds",
                     MetricUnit::Seconds,
-                    "ydb query operation duration",
+                    QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION,
                     &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
@@ -357,7 +395,7 @@ impl MetricsNames {
                     backend_ref,
                     "ydb_query_result_rows",
                     MetricUnit::Count,
-                    "ydb query result rows",
+                    QUERY_RESULT_ROWS_DESCRIPTION,
                     &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
@@ -366,7 +404,7 @@ impl MetricsNames {
                     backend_ref,
                     "ydb_query_result_bytes",
                     MetricUnit::Bytes,
-                    "ydb query approximate result bytes",
+                    QUERY_RESULT_BYTES_DESCRIPTION,
                     &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
                 )
             }),
@@ -375,7 +413,7 @@ impl MetricsNames {
                     backend_ref,
                     "ydb_query_transactions_total",
                     MetricUnit::Count,
-                    "ydb retried transactions by result",
+                    QUERY_TRANSACTIONS_TOTAL_DESCRIPTION,
                     &with_transaction_name(
                         labeled("result", QueryTransactionResult::LABELS[result]),
                         "",
@@ -386,7 +424,7 @@ impl MetricsNames {
                 backend_ref,
                 "ydb_query_transaction_duration_seconds",
                 MetricUnit::Seconds,
-                "ydb retried transaction duration including all attempts",
+                QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
                 &with_transaction_name(base.to_vec(), ""),
             ),
             dynamic: DynamicCaches::default(),

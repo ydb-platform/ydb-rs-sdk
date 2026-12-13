@@ -11,3 +11,4 @@ ydb-grpc-helpers/target/
 .kilo/
 .analysis/
 .superpowers/
+/docs/

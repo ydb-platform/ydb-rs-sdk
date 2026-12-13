@@ -157,7 +157,9 @@ fn is_valid_query_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::client_metrics::backend::NoopMetricsBackend;
-    use crate::client_metrics::{DefaultMetricsRecorder, MetricsRecorder};
+    use crate::client_metrics::{
+        DefaultMetricsRecorder, MetricsRecorder, QueryOperation, QueryTransactionResult,
+    };
     use std::fmt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -250,7 +252,7 @@ mod tests {
 
     impl Visit for QueryNameVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            if field.name() == "query_name" {
+            if matches!(field.name(), "query_name" | "transaction_name") {
                 self.0 = Some(format!("{value:?}"));
             }
         }
@@ -336,6 +338,39 @@ mod tests {
             query_names,
             vec!["Bad-Name", "Bad-Name", "Other-Bad-Name", "Other-Bad-Name"],
             "every malformed named-metric record must warn, including cache hits"
+        );
+    }
+
+    #[test]
+    fn invalid_transaction_name_warns_on_every_recorder_call() {
+        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
+        let transaction_names = warning_query_names(|| {
+            recorder.query_transaction(
+                Some("Bad-Transaction"),
+                QueryTransactionResult::Commit,
+                Duration::from_millis(1),
+            );
+            recorder.query_transaction(
+                Some("Bad-Transaction"),
+                QueryTransactionResult::Commit,
+                Duration::from_millis(1),
+            );
+            recorder.query_operation(
+                Some("Other-Bad-Transaction"),
+                QueryOperation::Exec,
+                true,
+                Duration::from_millis(1),
+            );
+        });
+
+        assert_eq!(
+            transaction_names,
+            vec![
+                "Bad-Transaction",
+                "Bad-Transaction",
+                "Other-Bad-Transaction"
+            ],
+            "every malformed transaction-metric record must warn, including cache hits"
         );
     }
 

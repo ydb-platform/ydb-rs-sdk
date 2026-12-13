@@ -57,6 +57,7 @@ pub(crate) type GrpcErrorsKey = GrpcCodeKey;
 pub(crate) type GrpcStreamMessagesKey = (usize, usize, usize);
 pub(crate) type GrpcConnectionsKey = usize;
 pub(crate) type GrpcConnectionEstablishKey = bool;
+pub(crate) type QueryOperationKey = usize;
 pub(crate) type QueryErrorsKey = (usize, usize);
 pub(crate) type QueryTransactionRetriesKey = usize;
 
@@ -73,15 +74,22 @@ pub(crate) struct QueryNamedHandles {
     pub(crate) result_bytes: HistogramHandle,
 }
 
+/// Series of one operation inside one named transaction, registered when that
+/// operation is first recorded.
+pub(crate) struct QueryOperationSeries {
+    pub(crate) operations_total: [CounterHandle; super::names::QUERY_RESULT_COUNT],
+    pub(crate) duration: HistogramHandle,
+    pub(crate) result_rows: HistogramHandle,
+    pub(crate) result_bytes: HistogramHandle,
+}
+
 /// Common and named query handles inherited by every step of one named transaction.
 pub(crate) struct QueryOperationHandles {
     pub(crate) transaction_name: Arc<str>,
-    pub(crate) operations_total:
-        [[CounterHandle; super::names::QUERY_RESULT_COUNT]; super::QueryOperation::LABEL_COUNT],
-    pub(crate) duration: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
+    /// Keyed by `QueryOperation::index()`; an operation that never runs inside the
+    /// transaction never registers its series.
+    pub(crate) operations: RwLock<HashMap<QueryOperationKey, Arc<QueryOperationSeries>>>,
     pub(crate) errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
-    pub(crate) result_rows: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
-    pub(crate) result_bytes: [HistogramHandle; super::QueryOperation::LABEL_COUNT],
     pub(crate) named: super::query_names::QueryNameCache<QueryNamedHandles>,
 }
 

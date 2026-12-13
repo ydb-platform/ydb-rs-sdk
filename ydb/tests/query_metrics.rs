@@ -224,6 +224,20 @@ async fn named_tx_with_client(
         .await
 }
 
+fn assert_no_unnamed_sizes(registry: &prometheus::Registry, operation: &str) {
+    for name in ["ydb_query_result_rows", "ydb_query_result_bytes"] {
+        assert_eq!(
+            histogram_sample_count_with_labels(
+                registry,
+                name,
+                &[("transaction_name", ""), ("operation", operation)],
+            ),
+            0,
+            "named sizes must not duplicate into unnamed {name}"
+        );
+    }
+}
+
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn transactions_record_commit_and_rollback_outcomes() -> YdbResult<()> {
@@ -512,6 +526,7 @@ async fn transaction_name_propagates_to_nested_named_and_unnamed_queries() -> Yd
             "named nested sizes must carry both labels"
         );
     }
+    assert_no_unnamed_sizes(&registry, "query_row");
     assert_eq!(
         counter_value(&registry, "ydb_query_operations_total"),
         2,
@@ -1179,6 +1194,19 @@ async fn named_transaction_records_infrastructure_error_without_retry() -> YdbRe
         0,
         "an error without a following attempt must not count as a retry"
     );
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_errors_total",
+            &[
+                ("transaction_name", "transfer"),
+                ("operation", "exec"),
+                ("status_code", "ABORTED"),
+            ],
+        ),
+        1,
+        "the failed exec must record its status in the named transaction"
+    );
 
     Ok(())
 }
@@ -1366,6 +1394,257 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
                 &[("result", result), ("transaction_name", "transfer")],
             ),
             1
+        );
+    }
+    assert_no_unnamed_sizes(&registry, "query");
+
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn transaction_name_reaches_failed_stream_start_in_transaction() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = AbortedHandler {
+        replies: tokio::sync::mpsc::unbounded_channel().0,
+    };
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client(&server, recorder).await?;
+    let client = client.clone_with_retry_settings(RetrySettings::dont_retry());
+
+    let result: YdbResultWithCustomerErr<()> = client
+        .query_client()
+        .retry_tx(closure!(async |tx: &mut Transaction| {
+            let _stream = QueryExecutor::query(&mut *tx, "SELECT 42 AS val").await?;
+            Ok(())
+        }))
+        .with_name("transfer")
+        .await;
+    assert!(
+        result.is_err(),
+        "the aborted stream start must fail retry_tx"
+    );
+
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_operations_total",
+            &[
+                ("transaction_name", "transfer"),
+                ("operation", "query"),
+                ("result", "error"),
+            ],
+        ),
+        1
+    );
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_errors_total",
+            &[
+                ("transaction_name", "transfer"),
+                ("operation", "query"),
+                ("status_code", "ABORTED"),
+            ],
+        ),
+        1
+    );
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_transactions_total",
+            &[("transaction_name", "transfer"), ("result", "error")],
+        ),
+        1
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler = AbortThenSucceedHandler {
+        replies: tokio::sync::mpsc::unbounded_channel().0,
+        attempts: attempts.clone(),
+        aborts: 3,
+    };
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client(&server, recorder.clone()).await?;
+
+    tx_with_client(&client, false).await?;
+
+    let handler = TxQueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
+    let (query_server, _query_reply_tx) = MockServer::start(handler).await;
+    let query_client = make_client(&query_server, recorder.clone()).await?;
+    let mut qc = query_client.query_client();
+    let _row = QueryExecutor::query_row(&mut qc, "SELECT 42 AS val")
+        .with_name("outside_tx")
+        .await?;
+
+    let handler = AbortedHandler {
+        replies: tokio::sync::mpsc::unbounded_channel().0,
+    };
+    let (error_server, _error_reply_tx) = MockServer::start(handler).await;
+    let error_client = make_client(&error_server, recorder).await?;
+    let mut error_qc = error_client.query_client();
+    let mut stream = QueryExecutor::query(&mut error_qc, "SELECT 42 AS val")
+        .with_name("outside_error")
+        .await?;
+    let result = stream.next_result_set().await;
+    assert!(
+        result.is_err(),
+        "the failed named stream must register its error without a transaction retry"
+    );
+    drop(stream);
+
+    let families = [
+        "ydb_query_operations_total",
+        "ydb_query_operation_duration_seconds",
+        "ydb_query_result_rows",
+        "ydb_query_result_bytes",
+        "ydb_query_transactions_total",
+        "ydb_query_transaction_duration_seconds",
+        "ydb_query_errors_total",
+        "ydb_query_transaction_retries_total",
+        "ydb_query_named_operations_total",
+        "ydb_query_named_operation_duration_seconds",
+        "ydb_query_named_errors_total",
+        "ydb_query_named_result_rows",
+        "ydb_query_named_result_bytes",
+    ];
+    let help_before: Vec<String> = families
+        .iter()
+        .map(|name| metric_help(&registry, name))
+        .collect();
+
+    // The handler aborts its first `aborts` calls in total, not per transaction.
+    attempts.store(0, std::sync::atomic::Ordering::SeqCst);
+    client
+        .query_client()
+        .retry_tx(closure!(async |tx: &mut Transaction| {
+            QueryExecutor::exec(&mut *tx, "UPSERT INTO t (id) VALUES (1)")
+                .with_name("debit_account")
+                .await?;
+            Ok(())
+        }))
+        .with_name("transfer")
+        .await?;
+
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "the named transaction must abort three attempts and then succeed"
+    );
+    for transaction_name in ["transfer", ""] {
+        assert_eq!(
+            counter_value_with_labels(
+                &registry,
+                "ydb_query_transaction_retries_total",
+                &[
+                    ("status_code", "ABORTED"),
+                    ("transaction_name", transaction_name),
+                ],
+            ),
+            3,
+            "transaction_name={transaction_name:?} must have three retries"
+        );
+        assert_eq!(
+            counter_value_with_labels(
+                &registry,
+                "ydb_query_errors_total",
+                &[
+                    ("operation", "exec"),
+                    ("status_code", "ABORTED"),
+                    ("transaction_name", transaction_name),
+                ],
+            ),
+            3,
+            "transaction_name={transaction_name:?} must have three exec errors"
+        );
+        assert_eq!(
+            counter_value_with_labels(
+                &registry,
+                "ydb_query_transactions_total",
+                &[("result", "commit"), ("transaction_name", transaction_name)],
+            ),
+            1,
+            "transaction_name={transaction_name:?} must have one commit"
+        );
+    }
+    for (result, expected) in [("ok", 1), ("error", 3)] {
+        assert_eq!(
+            counter_value_with_labels(
+                &registry,
+                "ydb_query_named_operations_total",
+                &[
+                    ("transaction_name", "transfer"),
+                    ("query_name", "debit_account"),
+                    ("result", result),
+                ],
+            ),
+            expected,
+            "named exec must record one success and three failures"
+        );
+    }
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_named_errors_total",
+            &[
+                ("transaction_name", "transfer"),
+                ("query_name", "debit_account"),
+                ("status_code", "ABORTED"),
+            ],
+        ),
+        3
+    );
+    assert_eq!(
+        histogram_sample_count_with_labels(
+            &registry,
+            "ydb_query_named_operation_duration_seconds",
+            &[
+                ("transaction_name", "transfer"),
+                ("query_name", "debit_account"),
+            ],
+        ),
+        4
+    );
+    for name in [
+        "ydb_query_named_result_rows",
+        "ydb_query_named_result_bytes",
+    ] {
+        assert_eq!(
+            histogram_sample_count_with_labels(
+                &registry,
+                name,
+                &[
+                    ("transaction_name", "transfer"),
+                    ("query_name", "debit_account"),
+                ],
+            ),
+            1,
+            "only the successful named exec must record result sizes"
+        );
+    }
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_query_named_operations_total",
+            &[("transaction_name", ""), ("query_name", "outside_tx")],
+        ),
+        1,
+        "a named query outside a transaction must use an empty transaction_name"
+    );
+
+    for (index, name) in families.iter().enumerate() {
+        assert_uniform_label_keys(&registry, name);
+        assert_eq!(
+            metric_help(&registry, name),
+            help_before[index],
+            "named rows must not change HELP for {name}"
         );
     }
 

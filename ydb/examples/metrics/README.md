@@ -81,7 +81,7 @@ The failing-query tick is a useful teaching point: the gRPC RPC succeeds
 (`grpc_code="ok"`), so only the query-service series move —
 `operations_total{result="error"}` and `errors_total{status_code=...}`.
 
-`ydb_query_transaction_retries_total{status_code}` stays at zero under normal
+`ydb_query_transaction_retries_total{transaction_name,status_code}` stays at zero under normal
 conditions — nothing retryable happens against a healthy local YDB. Stop the
 YDB container mid-run (`docker compose -f ydb/examples/metrics/docker-compose.yaml stop ydb`)
 to watch ABORTED / UNAVAILABLE retries, `errors_total`, and `grpc_errors_total`
@@ -142,14 +142,17 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   set of generated names (for example, one per request handler), matching
   `[a-z0-9_]{1,64}`. Static strings and owned `String` values are accepted as
   `Cow<'static, str>`. Never use query text, parameters, identifiers, or other
-  unbounded runtime data. The default metrics adapter records malformed names
-  under `query_name="__invalid__"` without interrupting the query and logs one
-  warning for every named-metric record with a malformed name (usually two
-  or three per request). All malformed names share a single
-  cache entry (`__invalid__`). Each client keeps at most 1000 query-name handle
-  entries in an internal FIFO cache. This is not a name limit or an overflow
-  bucket: an evicted name is registered again with its original label, while an
-  external backend may retain all previously registered series.
+  unbounded runtime data. The default metrics adapter records malformed query names
+  under `query_name="__invalid__"` and malformed transaction names under
+  `transaction_name="__invalid__"`, without interrupting execution. It logs one
+  warning for every metric record carrying a malformed name. All malformed names of
+  each kind share a single cache entry (`__invalid__`). Each client keeps at most
+  1000 query-name entries per named-query cache and 1000 transaction-name entries
+  per transaction cache in internal FIFO caches. This is not a name limit or an
+  overflow bucket: an evicted name is registered again with its original label, while
+  an external backend may retain all previously registered series. Each transaction
+  name adds four terminal series and five common-query series for each operation
+  when that operation is first recorded inside the transaction.
 
 ## Known limitations
 
