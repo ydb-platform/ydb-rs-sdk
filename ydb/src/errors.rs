@@ -575,7 +575,6 @@ mod error_classification_tests {
 
 to_custom_ydb_err!(
     YdbOrCustomerError,
-    std::convert::Infallible,
     http::Error,
     http::uri::InvalidUriParts,
     reqwest::Error,
@@ -595,6 +594,12 @@ to_custom_ydb_err!(
     tonic::codegen::http::uri::InvalidUri,
     url::ParseError
 );
+
+impl From<std::convert::Infallible> for YdbError {
+    fn from(e: std::convert::Infallible) -> Self {
+        match e {}
+    }
+}
 
 impl From<Box<dyn std::any::Any + Send>> for YdbError {
     fn from(e: Box<dyn std::any::Any + Send>) -> Self {

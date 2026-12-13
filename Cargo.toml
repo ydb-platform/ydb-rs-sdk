@@ -21,16 +21,17 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 incompatible_msrv = "warn"
 
+[workspace.lints.cargo]
+# A partial feature build can omit a valid use; CI denies warnings in the full source check.
+unused_dependencies = "warn"
+unused_workspace_dependencies = "deny"
+
 [workspace.dependencies]
 # Versions of those crates should match, that's why all of them are here.
 prost = "0.14.1"
-prost-types = "0.14.1"
 prost-build = "0.14.1"
 
-# Versions of those crates should match, that's why all of them are here.
-pbjson = "0.8.0"
 pbjson-types = "0.8.0"
-pbjson-build = "0.8.0"
 
 # Versions of those crates should match, that's why all of them are here.
 tonic = { version = "0.14.2", features = ["tls-ring", "tls-native-roots"] }

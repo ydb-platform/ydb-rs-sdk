@@ -9,11 +9,11 @@ description = "Crate contains generated low-level grpc code from YDB API protobu
 repository = "https://github.com/ydb-platform/ydb-rs-sdk/tree/master/ydb-grpc"
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 prost = { workspace = true }
-prost-types = { workspace = true }
-pbjson = { workspace = true }
-pbjson-types = { workspace = true }
 serde = { workspace = true }
 tonic = { workspace = true, features = [
     "tls-native-roots",
@@ -23,7 +23,6 @@ tonic-prost = { workspace = true }
 
 [build-dependencies]
 prost-build = { workspace = true }
-pbjson-build = { workspace = true }
 tonic-prost-build = { workspace = true }
 walkdir = "2"
 

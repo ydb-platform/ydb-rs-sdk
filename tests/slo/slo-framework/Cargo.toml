@@ -5,6 +5,9 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
@@ -19,7 +22,6 @@ opentelemetry-otlp = { version = "0.27", default-features = false, features = [
     "reqwest-rustls",
 ] }
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
-opentelemetry-semantic-conventions = "0.27"
 rand = "0.8.5"
 rand_core = "0.6.4"
 tokio = { version = "=1.38.1", features = ["full", "signal"] }
