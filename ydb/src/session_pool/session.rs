@@ -5,7 +5,7 @@
 //! dropping any owning state submits DeleteSession cleanup.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -13,6 +13,7 @@ use http::Uri;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use crate::client_metrics::SessionPoolAttachStreamCloseReason;
 use crate::errors::{YdbError, YdbResult, YdbStatusError};
 use crate::grpc_connection_manager::GrpcConnectionManager;
 use crate::grpc_wrapper::raw_query_service::client::RawQueryClient;
@@ -29,9 +30,14 @@ pub(super) struct CreatedSession {
 }
 
 impl CreatedSession {
-    pub(super) fn new(session_id: String, node_uri: Uri, cleanup: SessionCleanup) -> Self {
+    pub(super) fn new(
+        session_id: String,
+        node_uri: Uri,
+        cleanup: SessionCleanup,
+        pool: std::sync::Weak<super::pool::SessionPoolInner>,
+    ) -> Self {
         Self {
-            resource: SessionResource::new(cleanup, session_id, node_uri),
+            resource: SessionResource::new(cleanup, session_id, node_uri, pool),
         }
     }
 
@@ -57,9 +63,7 @@ impl CreatedSession {
             }
         }
 
-        let health = Arc::new(SessionHealth {
-            healthy: AtomicBool::new(true),
-        });
+        let health = Arc::new(SessionHealth::new());
         let listener_identity = identity.clone();
         let listener_health = health.clone();
         let listener = tokio::spawn(listen_attach_stream(
@@ -68,9 +72,11 @@ impl CreatedSession {
             listener_health,
             observer,
         ));
+        let mut resource = self.resource;
+        resource.close_emission.arm(health.clone());
         Ok(AttachedSession {
             _attach_listener: AttachSessionListener::Task(listener),
-            resource: self.resource,
+            resource,
             health,
         })
     }
@@ -83,6 +89,39 @@ pub(super) struct AttachedSession {
     _attach_listener: AttachSessionListener,
     resource: SessionResource,
     health: Arc<SessionHealth>,
+}
+
+/// Why a session became unusable, distinguishing keep-alive (attach stream) failures
+/// from other breaks for the close-reason metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SessionCloseCause {
+    Healthy,
+    Broken,
+    KeepaliveFailed,
+}
+
+impl SessionCloseCause {
+    /// Storage discriminants for the atomic `state` cell in [`SessionHealth`];
+    /// named so readers and writers never rely on raw numeric literals.
+    const STORED_HEALTHY: u8 = Self::Healthy as u8;
+    const STORED_BROKEN: u8 = Self::Broken as u8;
+    const STORED_KEEPALIVE_FAILED: u8 = Self::KeepaliveFailed as u8;
+
+    fn from_stored(value: u8) -> Self {
+        match value {
+            Self::STORED_HEALTHY => Self::Healthy,
+            Self::STORED_KEEPALIVE_FAILED => Self::KeepaliveFailed,
+            _ => Self::Broken,
+        }
+    }
+}
+
+/// Terminal states accepted by [`SessionHealth::transition_from_healthy`].
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum TerminalCloseCause {
+    Broken = SessionCloseCause::STORED_BROKEN,
+    KeepaliveFailed = SessionCloseCause::STORED_KEEPALIVE_FAILED,
 }
 
 impl AttachedSession {
@@ -98,9 +137,18 @@ impl AttachedSession {
         self.health.is_healthy()
     }
 
+    pub(super) fn close_cause(&self) -> SessionCloseCause {
+        self.health.close_cause()
+    }
+
     #[cfg(test)]
     pub(super) fn invalidate(&self) {
         self.health.mark_broken();
+    }
+
+    #[cfg(test)]
+    pub(super) fn invalidate_keepalive(&self) {
+        self.health.mark_keepalive_failed();
     }
 
     pub(super) fn ensure_healthy(&self) -> YdbResult<()> {
@@ -123,15 +171,22 @@ impl AttachedSession {
         session_id: String,
         node_uri: Uri,
         cleanup: SessionCleanup,
+        pool: std::sync::Weak<super::pool::SessionPoolInner>,
     ) -> Self {
-        let resource = SessionResource::new(cleanup, session_id, node_uri);
+        let mut resource = SessionResource::new(cleanup, session_id, node_uri, pool);
+        let health = Arc::new(SessionHealth::new());
+        resource.close_emission.arm(health.clone());
         Self {
             _attach_listener: AttachSessionListener::Stub,
-            health: Arc::new(SessionHealth {
-                healthy: AtomicBool::new(true),
-            }),
+            health,
             resource,
         }
+    }
+
+    /// Disarm the abnormal-close emission before an explicit pool close emits its
+    /// own, more specific close reason.
+    pub(super) fn disarm_close_emission(&mut self) {
+        self.resource.close_emission.disarm();
     }
 }
 
@@ -139,16 +194,59 @@ impl AttachedSession {
 struct SessionResource {
     cleanup: SessionCleanup,
     identity: Arc<SessionIdentity>,
+    /// Emits the close metric when the session record is dropped while the close
+    /// emission is still armed — the abnormal lease drop path. Explicit pool close
+    /// sites disarm it first and emit their own, more specific reason.
+    close_emission: SessionCloseEmission,
 }
 
 impl SessionResource {
-    fn new(cleanup: SessionCleanup, session_id: String, node_uri: Uri) -> Self {
+    fn new(
+        cleanup: SessionCleanup,
+        session_id: String,
+        node_uri: Uri,
+        pool: std::sync::Weak<super::pool::SessionPoolInner>,
+    ) -> Self {
         Self {
             cleanup,
             identity: Arc::new(SessionIdentity {
                 session_id,
                 node_uri,
             }),
+            close_emission: SessionCloseEmission::new(pool),
+        }
+    }
+}
+
+/// RAII guard counting an abnormal session close (lease dropped without returning
+/// the session to the pool). It stays disarmed until AttachSession succeeds and is
+/// disarmed again by every explicit close site.
+struct SessionCloseEmission {
+    pool: std::sync::Weak<super::pool::SessionPoolInner>,
+    health: Option<Arc<SessionHealth>>,
+}
+
+impl SessionCloseEmission {
+    fn new(pool: std::sync::Weak<super::pool::SessionPoolInner>) -> Self {
+        Self { pool, health: None }
+    }
+
+    fn arm(&mut self, health: Arc<SessionHealth>) {
+        self.health = Some(health);
+    }
+
+    fn disarm(&mut self) {
+        self.health = None;
+    }
+}
+
+impl Drop for SessionCloseEmission {
+    fn drop(&mut self) {
+        let Some(health) = &self.health else {
+            return;
+        };
+        if let Some(pool) = self.pool.upgrade() {
+            pool.record_abnormal_session_close(health.close_cause());
         }
     }
 }
@@ -165,20 +263,46 @@ struct SessionIdentity {
     node_uri: Uri,
 }
 
-/// One-way health signal shared with the AttachSession listener.
+/// One-way health and close-cause state shared with the AttachSession listener.
 ///
-/// No other data is published through this flag, so relaxed ordering is sufficient.
+/// The first terminal transition wins. A single atomic cell prevents readers from observing
+/// unhealthy state before its close cause. No other data is published through this state, so
+/// relaxed ordering is sufficient.
 struct SessionHealth {
-    healthy: AtomicBool,
+    state: AtomicU8,
 }
 
 impl SessionHealth {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(SessionCloseCause::STORED_HEALTHY),
+        }
+    }
+
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed)
+        self.state.load(Ordering::Relaxed) == SessionCloseCause::STORED_HEALTHY
+    }
+
+    fn close_cause(&self) -> SessionCloseCause {
+        SessionCloseCause::from_stored(self.state.load(Ordering::Relaxed))
     }
 
     fn mark_broken(&self) {
-        self.healthy.store(false, Ordering::Relaxed);
+        self.transition_from_healthy(TerminalCloseCause::Broken);
+    }
+
+    fn mark_keepalive_failed(&self) {
+        self.transition_from_healthy(TerminalCloseCause::KeepaliveFailed);
+    }
+
+    fn transition_from_healthy(&self, cause: TerminalCloseCause) {
+        // A failed CAS only means another terminal transition already recorded its cause.
+        let _ = self.state.compare_exchange(
+            SessionCloseCause::STORED_HEALTHY,
+            cause as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -261,7 +385,7 @@ async fn listen_attach_stream(
             .map_err(YdbError::from)
             .and_then(|message| RawSessionState::try_from(message).map_err(YdbError::from))
     });
-    let node_shutdown = loop {
+    let reason = loop {
         match events.next().await {
             Some(Ok(RawSessionState::Active)) => {}
             Some(Ok(RawSessionState::SessionShutdown)) => {
@@ -270,7 +394,7 @@ async fn listen_attach_stream(
                     hint = ?RawSessionState::SessionShutdown,
                     "query session attach listener received a shutdown hint"
                 );
-                break false;
+                break SessionPoolAttachStreamCloseReason::SessionShutdown;
             }
             Some(Ok(RawSessionState::NodeShutdown)) => {
                 warn!(
@@ -278,7 +402,7 @@ async fn listen_attach_stream(
                     hint = ?RawSessionState::NodeShutdown,
                     "query session attach listener received a shutdown hint"
                 );
-                break true;
+                break SessionPoolAttachStreamCloseReason::NodeShutdown;
             }
             Some(Err(err)) => {
                 warn!(
@@ -286,20 +410,27 @@ async fn listen_attach_stream(
                     error = %err,
                     "query session attach listener failed"
                 );
-                break false;
+                break SessionPoolAttachStreamCloseReason::Error;
             }
             None => {
                 warn!(
                     session_id = %identity.session_id,
                     "query session attach stream closed"
                 );
-                break false;
+                break SessionPoolAttachStreamCloseReason::StreamClosed;
             }
         }
     };
 
-    health.mark_broken();
-    if node_shutdown {
+    observer.attach_stream_closed(reason);
+    // Preserve transport failures for the later close metric; every other terminal
+    // stream outcome makes the session generically broken.
+    if reason == SessionPoolAttachStreamCloseReason::Error {
+        health.mark_keepalive_failed();
+    } else {
+        health.mark_broken();
+    }
+    if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
         observer.node_shutdown(&identity.node_uri);
     }
 }
@@ -308,6 +439,7 @@ async fn listen_attach_stream(
 mod tests {
     use super::*;
     use crate::GrpcOptions;
+    use crate::client_metrics::DefaultMetricsRecorder;
     use crate::grpc_wrapper::runtime_interceptors::MultiInterceptor;
     use crate::load_balancer::{SharedLoadBalancer, StaticLoadBalancer};
 
@@ -319,7 +451,103 @@ mod tests {
             "bench".to_string(),
             MultiInterceptor::new(),
             GrpcOptions::default(),
+            Arc::new(DefaultMetricsRecorder::new()),
         )
+    }
+
+    #[test]
+    fn broken_then_keepalive_failure_preserves_broken() {
+        let health = SessionHealth::new();
+
+        health.mark_broken();
+        health.mark_keepalive_failed();
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::Broken);
+    }
+
+    #[test]
+    fn keepalive_failure_then_broken_preserves_keepalive_failure() {
+        let health = SessionHealth::new();
+
+        health.mark_keepalive_failed();
+        health.mark_broken();
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::KeepaliveFailed);
+    }
+
+    #[test]
+    fn unknown_stored_state_is_broken() {
+        let health = SessionHealth::new();
+        health.state.store(u8::MAX, Ordering::Relaxed);
+
+        assert!(!health.is_healthy());
+        assert_eq!(health.close_cause(), SessionCloseCause::Broken);
+    }
+
+    #[test]
+    fn session_health_uses_single_atomic_cell() {
+        assert_eq!(
+            std::mem::size_of::<SessionHealth>(),
+            std::mem::size_of::<AtomicU8>(),
+            "health and its close cause must share one atomic cell"
+        );
+    }
+
+    #[test]
+    fn concurrent_keepalive_failure_never_exposes_broken() {
+        const ITERATIONS: usize = 10_000;
+        const THREADS: usize = 2;
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+        let healths: Vec<_> = (0..ITERATIONS).map(|_| SessionHealth::new()).collect();
+        let start = std::sync::Barrier::new(THREADS);
+        let finish = std::sync::Barrier::new(THREADS);
+        let deadline = std::time::Instant::now() + WAIT_TIMEOUT;
+        let (mismatch, timeout) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for health in &healths {
+                    start.wait();
+                    health.mark_keepalive_failed();
+                    finish.wait();
+                }
+            });
+            let reader = scope.spawn(|| {
+                let mut mismatch = None;
+                let mut timeout = None;
+                for (index, health) in healths.iter().enumerate() {
+                    start.wait();
+                    let terminal = loop {
+                        if !health.is_healthy() {
+                            break true;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            break false;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    if terminal {
+                        let cause = health.close_cause();
+                        if cause != SessionCloseCause::KeepaliveFailed && mismatch.is_none() {
+                            mismatch = Some((index, cause));
+                        }
+                    } else if timeout.is_none() {
+                        timeout = Some(index);
+                    }
+                    finish.wait();
+                }
+                (mismatch, timeout)
+            });
+            writer.join().expect("keepalive writer must finish");
+            reader.join().expect("close-cause reader must finish")
+        });
+
+        assert_eq!(
+            mismatch, None,
+            "a terminal keepalive failure must expose its actual cause"
+        );
+        assert_eq!(timeout, None, "close-cause reader timed out");
     }
 
     #[tokio::test]
@@ -347,12 +575,11 @@ mod tests {
             cleanup,
             "attached".to_string(),
             Uri::from_static("http://127.0.0.1/bench"),
+            std::sync::Weak::new(),
         );
         let session = AttachedSession {
             _attach_listener: AttachSessionListener::Task(listener),
-            health: Arc::new(SessionHealth {
-                healthy: AtomicBool::new(true),
-            }),
+            health: Arc::new(SessionHealth::new()),
             resource,
         };
 

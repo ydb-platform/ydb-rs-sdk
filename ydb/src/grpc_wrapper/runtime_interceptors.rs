@@ -10,17 +10,32 @@ use tonic::transport::Channel;
 pub(crate) type InterceptorResult<T> = std::result::Result<T, InterceptorError>;
 pub(crate) type InterceptorRequest = http::request::Request<tonic::body::Body>;
 
+/// Endpoint context: the original address and bound metric handles of the channel an RPC travels through.
+/// Tonic builds request URIs path-only (the authority lives in the channel), so
+/// interceptors cannot recover the endpoint from `req.uri()`; the channel stamps it.
+pub(crate) struct EndpointContext {
+    pub(crate) endpoint: Arc<str>,
+    pub(crate) metrics: Arc<dyn crate::client_metrics::GrpcEndpointMetrics>,
+}
+
 #[derive(Clone)]
 pub(crate) struct InterceptedChannel {
     inner: Channel,
     interceptor: MultiInterceptor,
+    endpoint_context: Arc<EndpointContext>,
 }
 
 impl InterceptedChannel {
-    pub fn new(channel: Channel, interceptor: MultiInterceptor) -> Self {
+    /// Stamps the pool-owned endpoint context into every request's extensions.
+    pub fn new(
+        channel: Channel,
+        interceptor: MultiInterceptor,
+        endpoint_context: Arc<EndpointContext>,
+    ) -> Self {
         Self {
             inner: channel,
             interceptor,
+            endpoint_context,
         }
     }
 }
@@ -30,13 +45,15 @@ impl tower::Service<InterceptorRequest> for InterceptedChannel {
     type Error = InterceptorError;
     type Future = ChannelFuture;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+    fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
         self.inner
             .poll_ready(cx)
             .map_err(InterceptorError::Transport)
     }
 
     fn call(&mut self, mut req: InterceptorRequest) -> Self::Future {
+        req.extensions_mut()
+            .insert(Arc::clone(&self.endpoint_context));
         let mut metadata: RequestMetadata = None;
         req = match self.interceptor.on_call(&mut metadata, req) {
             Ok(res) => res,

@@ -5,7 +5,8 @@ use crate::client_operation::OperationClient;
 use crate::client_query::QueryClient;
 use crate::client_scheme::client::SchemeClient;
 use crate::client_table::TableClient;
-use crate::discovery::Discovery;
+use crate::connection_pool::{ConnectionPool, Simple};
+use crate::discovery::{Discovery, DiscoveryState};
 use crate::errors::YdbResult;
 use crate::load_balancer::SharedLoadBalancer;
 use crate::session_pool::{SessionPool, default_session_pool_settings};
@@ -15,7 +16,7 @@ use crate::waiter::Waiter;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::client_metrics::names::MetricsNames;
+use crate::client_metrics::MetricsRecorder;
 use crate::client_topic::client::TopicClient;
 use crate::client_topic::compression::{Executor, default_executor};
 use crate::grpc_connection_manager::GrpcConnectionManager;
@@ -36,10 +37,12 @@ pub struct Client {
     executor: Arc<dyn Executor>,
     session_pool: SessionPool,
     retry_settings: RetrySettings,
-    metrics_names: MetricsNames,
+    metrics_recorder: Arc<dyn MetricsRecorder>,
 }
 
 impl Client {
+    // Constructor plumbing mirrors the Client fields one-to-one; bundling would obscure that.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn init(
         credentials: DBCredentials,
         discovery: Arc<dyn Discovery>,
@@ -47,7 +50,7 @@ impl Client {
         load_balancer: SharedLoadBalancer,
         executor: Option<Arc<dyn Executor>>,
         retry_settings: RetrySettings,
-        metrics_names: MetricsNames,
+        metrics_recorder: Arc<dyn MetricsRecorder>,
     ) -> YdbResult<Self> {
         let executor = match executor {
             Some(e) => e,
@@ -58,6 +61,7 @@ impl Client {
             connection_manager.clone(),
             discovery.clone(),
             default_session_pool_settings(),
+            metrics_recorder.clone(),
         );
 
         let client = Client {
@@ -68,9 +72,15 @@ impl Client {
             executor,
             session_pool,
             retry_settings,
-            metrics_names,
+            metrics_recorder,
         };
         client.wait().await?;
+        // Dropping the JoinHandle detaches the cleanup task; its Weak pool
+        // reference and shutdown notification bound its lifetime.
+        drop(spawn_discovery_cleanup(
+            client.discovery.subscribe(),
+            client.connection_manager.weak_pool(),
+        ));
 
         Ok(client)
     }
@@ -88,7 +98,7 @@ impl Client {
             executor: self.executor.clone(),
             session_pool: self.session_pool.clone(),
             retry_settings,
-            metrics_names: self.metrics_names.clone(),
+            metrics_recorder: self.metrics_recorder.clone(),
         }
     }
 
@@ -102,6 +112,7 @@ impl Client {
             self.connection_manager.clone(),
             self.discovery.clone(),
             settings,
+            self.metrics_recorder.clone(),
         )
         .await?;
         Ok(Self {
@@ -122,8 +133,8 @@ impl Client {
     /// Create instance of client for table service
     #[instrument(name = "ydb.Driver.TableClient", skip_all, fields(db.system.name = "ydb", db.namespace = %self.credentials.database))]
     pub fn table_client(&self) -> TableClient {
-        self.metrics_names
-            .client_new_table_client_counter
+        self.metrics_recorder
+            .client_new_table_client_counter()
             .increment(1);
         TableClient::new(
             self.connection_manager.clone(),
@@ -135,22 +146,22 @@ impl Client {
     /// Create instance of client for query service.
     #[instrument(name = "ydb.Driver.QueryClient", skip_all, fields(db.system.name = "ydb", db.namespace = %self.credentials.database))]
     pub fn query_client(&self) -> QueryClient {
-        self.metrics_names
-            .client_new_query_client_counter
+        self.metrics_recorder
+            .client_new_query_client_counter()
             .increment(1);
         QueryClient::new(
             self.connection_manager.clone(),
             self.session_pool.clone(),
             self.retry_settings.clone(),
-            self.metrics_names.clone(),
+            self.metrics_recorder.clone(),
         )
     }
 
     /// Create instance of client for directory service
     #[instrument(name = "ydb.Driver.SchemeClient", skip_all, fields(db.system.name = "ydb", db.namespace = %self.credentials.database))]
     pub fn scheme_client(&self) -> SchemeClient {
-        self.metrics_names
-            .client_new_scheme_client_counter
+        self.metrics_recorder
+            .client_new_scheme_client_counter()
             .increment(1);
         SchemeClient::new(self.connection_manager.clone())
     }
@@ -158,8 +169,8 @@ impl Client {
     /// Create instance of client for topic service
     #[instrument(name = "ydb.Driver.TopicClient", skip_all, fields(db.system.name = "ydb", db.namespace = %self.credentials.database))]
     pub fn topic_client(&self) -> TopicClient {
-        self.metrics_names
-            .client_new_topic_client_counter
+        self.metrics_recorder
+            .client_new_topic_client_counter()
             .increment(1);
         TopicClient::new(
             self.connection_manager.clone(),
@@ -204,6 +215,35 @@ impl Client {
     }
 }
 
+pub(crate) fn spawn_discovery_cleanup(
+    mut updates: futures_util::stream::BoxStream<'static, Arc<DiscoveryState>>,
+    pool: std::sync::Weak<ConnectionPool<Simple>>,
+) -> tokio::task::JoinHandle<()> {
+    use futures_util::StreamExt;
+
+    tokio::spawn(async move {
+        let Some(shutdown) = pool.upgrade().map(|pool| pool.shutdown_notifier()) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                update = updates.next() => {
+                    let Some(state) = update else {
+                        break;
+                    };
+                    let Some(pool) = pool.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = pool.remove_stale(&state.original_node_uris()) {
+                        tracing::warn!(%error, "failed to remove stale connection pool entries");
+                    }
+                }
+                () = shutdown.notified() => break,
+            }
+        }
+    })
+}
+
 const DEFAULT_OPERATION_TIMEOUT: Option<Duration> = None;
 
 #[derive(Copy, Clone, Debug)]
@@ -232,5 +272,105 @@ impl Default for TimeoutSettings {
         TimeoutSettings {
             operation_timeout: DEFAULT_OPERATION_TIMEOUT,
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_cleanup_tests {
+    use super::*;
+    use crate::GrpcOptions;
+    use crate::client_metrics::test_recorder::TestRecorder;
+    use crate::connection_pool::{ConnectionPool, Simple};
+    use crate::discovery::{DiscoveryState, NodeInfo};
+    use futures_util::StreamExt;
+    use http::Uri;
+    use std::sync::Arc;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    fn uri(value: &str) -> Uri {
+        value.parse().expect("valid test URI")
+    }
+
+    fn state(nodes: &[Uri]) -> Arc<DiscoveryState> {
+        Arc::new(DiscoveryState::new(
+            std::time::Instant::now(),
+            nodes
+                .iter()
+                .cloned()
+                .map(|uri| NodeInfo::new(uri, String::new()))
+                .collect(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn discovery_cleanup_removes_missing_pool_entries() -> YdbResult<()> {
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder.clone(),
+        ));
+        let first = uri("grpc://first:2135");
+        let second = uri("grpc://second:2135");
+        pool.connection_with_metrics(&first).await?;
+        pool.connection_with_metrics(&second).await?;
+        assert_eq!(recorder.active_grpc_connections(), 2.0);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = spawn_discovery_cleanup(
+            UnboundedReceiverStream::new(rx).boxed(),
+            Arc::downgrade(&pool),
+        );
+
+        tx.send(state(&[first]))
+            .expect("cleanup task must be running");
+        drop(tx);
+        task.await.expect("cleanup task must finish");
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
+        assert_eq!(
+            recorder.removed_endpoints(),
+            vec![Arc::<str>::from("second:2135")],
+            "cleanup must purge exactly the endpoint removed from discovery"
+        );
+        drop(pool);
+        assert_eq!(recorder.active_grpc_connections(), 0.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_discovery_stream_does_not_remove_pool_entries() -> YdbResult<()> {
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder.clone(),
+        ));
+        pool.connection_with_metrics(&uri("grpc://static:2135"))
+            .await?;
+        let task =
+            spawn_discovery_cleanup(futures_util::stream::empty().boxed(), Arc::downgrade(&pool));
+
+        task.await.expect("empty discovery stream must finish");
+        assert_eq!(recorder.active_grpc_connections(), 1.0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleanup_task_does_not_keep_pool_alive() {
+        const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
+
+        let recorder = Arc::new(TestRecorder::new());
+        let pool = Arc::new(ConnectionPool::<Simple>::new(
+            GrpcOptions::default(),
+            recorder,
+        ));
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<Arc<DiscoveryState>>();
+        let task = spawn_discovery_cleanup(
+            UnboundedReceiverStream::new(rx).boxed(),
+            Arc::downgrade(&pool),
+        );
+
+        drop(pool);
+        tokio::time::timeout(CLEANUP_TIMEOUT, task)
+            .await
+            .expect("cleanup task must stop after pool drop")
+            .expect("cleanup task must not panic");
     }
 }

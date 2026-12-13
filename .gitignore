@@ -9,3 +9,6 @@ key.json
 .vscode/tasks.json
 ydb-grpc-helpers/target/
 .kilo/
+.analysis/
+.superpowers/
+/docs/
