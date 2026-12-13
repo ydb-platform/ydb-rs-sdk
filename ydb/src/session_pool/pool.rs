@@ -49,6 +49,21 @@ impl Drop for CreateInProgressGuard<'_> {
     }
 }
 
+/// Declared before the permit so its drop runs after the permit is released or moved into a lease.
+/// This final refresh prevents a cancelled session creation from leaving a stale active gauge.
+struct SessionPermitGaugeGuard<'a> {
+    inner: &'a SessionPoolInner,
+    armed: bool,
+}
+
+impl Drop for SessionPermitGaugeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.update_session_pool_gauges();
+        }
+    }
+}
+
 /// Pairs with the manual `pending_acquires` increment in `acquire_permit`; keeps the
 /// pending gauge correct when the wait is cancelled or times out.
 struct PendingAcquireGuard<'a> {
@@ -489,11 +504,16 @@ impl SessionPool {
     }
 
     async fn acquire_explicit_inner(&self) -> Result<SessionPoolLease, AcquireSessionError> {
+        let mut permit_gauge = SessionPermitGaugeGuard {
+            inner: self.inner.as_ref(),
+            armed: false,
+        };
         let permit = self
             .inner
             .acquire_permit()
             .await
             .map_err(AcquireSessionError::from)?;
+        permit_gauge.armed = true;
 
         while let Some(item) = self.inner.pop_explicit_idle() {
             if let Some(reason) = self.inner.session_close_reason(&item.record) {
@@ -507,7 +527,6 @@ impl SessionPool {
                 session_id = item.record.session.session_id(),
                 "got query session from pool"
             );
-            self.inner.update_session_pool_gauges();
             return Ok(SessionPoolLease::new(item, permit, self.inner.clone()));
         }
 
@@ -517,12 +536,10 @@ impl SessionPool {
                     session_id = item.record.session.session_id(),
                     "created query session for pool"
                 );
-                self.inner.update_session_pool_gauges();
                 Ok(SessionPoolLease::new(item, permit, self.inner.clone()))
             }
             Err(error) => {
                 drop(permit);
-                self.inner.update_session_pool_gauges();
                 Err(AcquireSessionError::Other(error))
             }
         }

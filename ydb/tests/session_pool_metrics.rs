@@ -6,12 +6,13 @@
 
 mod mock_server;
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use ydb::{
     QueryExecutor, SessionPoolSettings, Transaction, YdbResult, YdbResultWithCustomerErr, closure,
 };
-use ydb_grpc::ydb_proto::query::SessionState;
+use ydb_grpc::ydb_proto::query::{CreateSessionResponse, SessionState};
 use ydb_grpc::ydb_proto::status_ids::StatusCode;
 
 use crate::mock_server::handler::{FromHandlerToService, Handler, Incoming, Reply};
@@ -35,6 +36,101 @@ async fn tx_upsert(client: &ydb::Client, val: i64) -> YdbResultWithCustomerErr<(
             Ok(())
         }))
         .await
+}
+
+type CreateSessionReply =
+    tokio::sync::oneshot::Sender<Result<tonic::Response<CreateSessionResponse>, tonic::Status>>;
+
+struct DelayedCreateSessionHandler {
+    pending: Mutex<Option<CreateSessionReply>>,
+    received: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl DelayedCreateSessionHandler {
+    fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        let (received, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                pending: Mutex::new(None),
+                received,
+            },
+            rx,
+        )
+    }
+}
+
+impl Handler for DelayedCreateSessionHandler {
+    fn handle(&self, incoming: Incoming) -> Option<Incoming> {
+        let Incoming::Query(QueryIncoming::CreateSession(_, reply_tx)) = incoming else {
+            return Some(incoming);
+        };
+        *self.pending.lock().expect("pending CreateSession lock") = Some(reply_tx);
+        self.received
+            .send(())
+            .expect("CreateSession receiver must remain open");
+        None
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn cancelled_create_session_clears_gauges_and_records_one_cancellation() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let (handler, mut create_session_rx) = DelayedCreateSessionHandler::new();
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client(&server, recorder)
+        .await?
+        .with_session_pool(SessionPoolSettings::new().with_limit(1))
+        .await?;
+    let cancelled_before = counter_value_with_label(
+        &registry,
+        "ydb_session_pool_acquire_total",
+        "result",
+        "cancelled",
+    );
+
+    let mut operation_client = client.query_client();
+    let operation = tokio::spawn(async move { operation_client.exec("SELECT 1").await });
+    tokio::time::timeout(WAIT_TIMEOUT, create_session_rx.recv())
+        .await
+        .expect("CreateSession must reach the mock before the deadline")
+        .expect("CreateSession notification channel must remain open");
+    assert_eq!(
+        gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", "creating"),
+        1.0,
+        "the test must cancel while CreateSession is in flight"
+    );
+
+    operation.abort();
+    let error = operation
+        .await
+        .expect_err("operation task must be cancelled");
+    assert!(error.is_cancelled());
+
+    for state in ["active", "creating"] {
+        assert_eq!(
+            gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", state),
+            0.0,
+            "{state} gauge must be zero immediately after cancellation"
+        );
+    }
+    assert_eq!(
+        gauge_value(&registry, "ydb_session_pool_pending_requests"),
+        0.0,
+        "pending gauge must remain zero when the semaphore slot was already acquired"
+    );
+    assert_eq!(
+        counter_value_with_label(
+            &registry,
+            "ydb_session_pool_acquire_total",
+            "result",
+            "cancelled",
+        ),
+        cancelled_before + 1,
+        "cancelling session creation must record exactly one cancelled acquire"
+    );
+
+    Ok(())
 }
 
 #[tokio::test]
