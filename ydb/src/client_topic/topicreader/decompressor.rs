@@ -204,7 +204,7 @@ fn split_into_batches(
         .flat_map(|partition_data| partition_data.batches.iter())
         .map(|batch| batch.message_data.len())
         .sum();
-    let chunk_size = (total_messages / parallelism.get()).clamp(1, MAX_MESSAGES_PER_CHUNK);
+    let chunk_size = (total_messages / parallelism).clamp(1, MAX_MESSAGES_PER_CHUNK);
 
     let mut batches = Vec::new();
     for partition_data in resp.partition_data {
