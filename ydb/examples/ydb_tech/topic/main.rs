@@ -20,7 +20,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(std::env::VarError::NotPresent) => "grpc://localhost:2136/local".to_owned(),
         Err(error) => return Err(error.into()),
     };
-    // [BEGIN topic_init]
+    // [START topic_init]
     let client = ClientBuilder::new_from_connection_string(connection_string)?
         .build()
         .await?;
@@ -41,7 +41,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .name("transaction".into())
             .build()?,
     ];
-    // [BEGIN topic_create]
+    // [START topic_create]
     topic_client
         .create_topic(
             topic_path.clone(),
@@ -77,7 +77,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
 
-        // [BEGIN topic_alter]
+        // [START topic_alter]
         topic_client
             .alter_topic(
                 topic_path.clone(),
@@ -88,7 +88,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         // [END topic_alter]
 
-        // [BEGIN topic_describe]
+        // [START topic_describe]
         let description = topic_client
             .describe_topic(
                 topic_path.clone(),
@@ -102,7 +102,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err(YdbError::Custom("Unexpected consumer count".into()));
         }
 
-        // [BEGIN topic_start_writer]
+        // [START topic_start_writer]
         let writer = topic_client
             .create_writer_with_params(
                 TopicWriterOptions::builder()
@@ -113,7 +113,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         // [END topic_start_writer]
 
-        // [BEGIN topic_write]
+        // [START topic_write]
         writer
             .write(
                 TopicWriterMessage::builder()
@@ -132,7 +132,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .build(),
             )
             .await?;
-        // [BEGIN topic_write_ack]
+        // [START topic_write_ack]
         writer
             .write_with_ack(
                 TopicWriterMessage::builder()
@@ -143,14 +143,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // [END topic_write_ack]
         writer.stop().await?;
 
-        // [BEGIN topic_start_reader]
+        // [START topic_start_reader]
         let mut reader = topic_client
             .create_reader("my-consumer", &topic_path)
             .await?;
         // [END topic_start_reader]
         let mut payloads = Vec::new();
         while payloads.len() < 2 {
-            // [BEGIN topic_read_commit]
+            // [START topic_read_commit]
             let mut batch = reader.read_batch().await?;
             reader.commit(batch.get_commit_marker())?;
             // [END topic_read_commit]
@@ -168,7 +168,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut reader = topic_client.create_reader("ack", &topic_path).await?;
         let mut received = 0;
         while received < 2 {
-            // [BEGIN topic_read_commit_ack]
+            // [START topic_read_commit_ack]
             let batch = reader.read_batch().await?;
             reader.commit_with_ack(batch.get_commit_marker()).await?;
             // [END topic_read_commit_ack]
@@ -176,7 +176,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         drop(reader);
 
-        // [BEGIN topic_reader_selectors]
+        // [START topic_reader_selectors]
         let mut reader = topic_client
             .create_reader_with_params(
                 TopicReaderOptions::builder()
@@ -210,7 +210,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 [&mut reader, &mut received],
                 async |tx: &mut Transaction| {
                     while *received < 2 {
-                        // [BEGIN topic_read_tx]
+                        // [START topic_read_tx]
                         let batch = reader.pop_batch_in_tx(tx).await?;
                         // processing batch.messages and committing the transaction
                         // [END topic_read_tx]
@@ -231,7 +231,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     .await;
 
-    // [BEGIN topic_drop]
+    // [START topic_drop]
     topic_client.drop_topic(topic_path).await?;
     // [END topic_drop]
     topic_client.drop_topic(second_topic).await?;
