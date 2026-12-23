@@ -59,6 +59,8 @@ rejected for scenarios `2`–`4`.
 Shutdown: Ctrl+C or `kill -TERM`. Scenarios share a 5 s grace period;
 unresponsive tasks are then aborted and awaited. The client is dropped last,
 which emits `ydb_session_pool_sessions_closed_total{reason="shutdown"}`.
+The example then keeps the Tokio runtime alive for a bounded 250 ms cleanup
+grace, allowing detached `DeleteSession` calls to finish before process exit.
 
 ## How it works
 

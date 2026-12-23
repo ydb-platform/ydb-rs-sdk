@@ -78,6 +78,8 @@ impl Cli {
     }
 }
 
+const CLIENT_CLEANUP_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The client shared by scenario tasks. `RwLock` allows the reconnect scenario
 /// to swap in a freshly built client; scenarios clone the inner `Arc` and drop
 /// the read guard immediately, so locks are never held across RPC awaits.
@@ -156,10 +158,16 @@ async fn main() -> YdbResult<()> {
     cancel.cancel();
     join_scenarios(tasks, std::time::Duration::from_secs(5)).await;
 
-    // Dropping the last client handle shuts the session pool down:
-    // `ydb_session_pool_sessions_closed_total{reason="shutdown"}` is emitted here.
+    // Dropping the last client handle shuts the session pool down and emits
+    // `ydb_session_pool_sessions_closed_total{reason="shutdown"}`. Keep the
+    // Tokio runtime alive briefly so detached DeleteSession calls can finish.
     drop(client);
+    wait_for_detached_cleanup(CLIENT_CLEANUP_GRACE).await;
     Ok(())
+}
+
+async fn wait_for_detached_cleanup(grace: std::time::Duration) {
+    tokio::time::sleep(grace).await;
 }
 
 async fn join_scenarios(mut tasks: Vec<tokio::task::JoinHandle<()>>, grace: std::time::Duration) {
@@ -299,6 +307,23 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cleanup_waits_for_bounded_grace() {
+        let grace = std::time::Duration::from_millis(10);
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let _guard = DropGuard(Arc::new(AtomicBool::new(false)));
+            drop(_guard);
+            wait_for_detached_cleanup(grace).await;
+        })
+        .await
+        .expect("detached cleanup grace must remain bounded");
+        assert!(
+            started.elapsed() >= grace,
+            "cleanup must keep the runtime alive for the configured grace"
+        );
     }
 
     #[tokio::test]
