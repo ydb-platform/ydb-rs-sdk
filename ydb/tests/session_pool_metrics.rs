@@ -199,6 +199,11 @@ async fn acquire_create_gauges_and_use_metrics() -> YdbResult<()> {
         metric_present(&registry, "ydb_session_pool_pending_requests"),
         "ydb_session_pool_pending_requests must be registered"
     );
+    assert_eq!(
+        metric_help(&registry, "ydb_session_pool_sessions"),
+        "ydb session pool entries by state (idle, active, creating)",
+        "one metric family must describe every exposed state"
+    );
 
     Ok(())
 }

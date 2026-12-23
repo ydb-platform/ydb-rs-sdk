@@ -48,6 +48,10 @@ pub(crate) const QUERY_NAMED_RESULT_ROWS_DESCRIPTION: &str = "ydb named query re
 pub(crate) const QUERY_NAMED_RESULT_BYTES_DESCRIPTION: &str =
     "ydb named query approximate result bytes";
 
+/// HELP text shared by every state in `ydb_session_pool_sessions`.
+const SESSION_POOL_SESSIONS_DESCRIPTION: &str =
+    "ydb session pool entries by state (idle, active, creating)";
+
 /// Number of `result` label values for `ydb_query_operations_total`; sizes its
 /// per-operation handle arrays. Indexed by `usize::from(!ok)`.
 pub(crate) const QUERY_RESULT_COUNT: usize = 2;
@@ -274,21 +278,21 @@ impl MetricsNames {
                 backend_ref,
                 "ydb_session_pool_sessions",
                 MetricUnit::Count,
-                "ydb session pool sessions in idle state",
+                SESSION_POOL_SESSIONS_DESCRIPTION,
                 &labeled("state", "idle"),
             ),
             session_pool_sessions_active: gauge(
                 backend_ref,
                 "ydb_session_pool_sessions",
                 MetricUnit::Count,
-                "ydb session pool sessions leased to callers",
+                SESSION_POOL_SESSIONS_DESCRIPTION,
                 &labeled("state", "active"),
             ),
             session_pool_sessions_creating: gauge(
                 backend_ref,
                 "ydb_session_pool_sessions",
                 MetricUnit::Count,
-                "ydb session pool CreateSession RPCs in flight",
+                SESSION_POOL_SESSIONS_DESCRIPTION,
                 &labeled("state", "creating"),
             ),
             session_pool_size_limit: gauge(
