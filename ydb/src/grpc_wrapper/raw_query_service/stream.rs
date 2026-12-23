@@ -165,6 +165,37 @@ impl ExecuteQueryStream {
         )
     }
 
+    async fn finish_with_error(
+        &mut self,
+        error: crate::grpc_wrapper::raw_errors::RawError,
+    ) -> crate::grpc_wrapper::raw_errors::RawError {
+        if !matches!(
+            error,
+            crate::grpc_wrapper::raw_errors::RawError::YdbStatus(_)
+        ) {
+            return error;
+        }
+
+        // A YDB operation status is an application-level terminal outcome, not a
+        // transport failure. Consume the clean response trailer so dropping the
+        // stream cannot turn it into a synthetic CANCELLED transport error. If
+        // the trailer itself fails, prefer that transport error: the session is
+        // no longer known to be reusable.
+        let drain_result: RawResult<()> = async {
+            while let Some(part) = self.recv_part().await? {
+                self.absorb_part_metadata(&part);
+            }
+            Ok(())
+        }
+        .await;
+        drop(self.grpc.take());
+        self.finished = true;
+        match drain_result {
+            Ok(()) => error,
+            Err(transport_error) => transport_error,
+        }
+    }
+
     /// Drain the stream and assemble all result sets, buffering parts by
     /// `result_set_index`. Required when `concurrent_result_sets=true` because
     /// the server may interleave parts from different result sets.
@@ -173,7 +204,9 @@ impl ExecuteQueryStream {
 
         let result: RawResult<Vec<RawResultSet>> = async {
             while let Some(part) = self.recv_part().await? {
-                self.ingest_part(&part)?;
+                if let Err(error) = self.ingest_part(&part) {
+                    return Err(self.finish_with_error(error).await);
+                }
                 Self::append_part_to_index(&mut by_index, part)?;
             }
 
@@ -203,7 +236,9 @@ impl ExecuteQueryStream {
         };
         match stream.message().await? {
             Some(part) => {
-                self.ingest_part(&part)?;
+                if let Err(error) = self.ingest_part(&part) {
+                    return Err(self.finish_with_error(error).await);
+                }
                 self.pending_part = Some(part);
             }
             None => self.finished = true,
@@ -251,7 +286,10 @@ impl ExecuteQueryStream {
                 }
             };
 
-            let tx_id_from_part = self.ingest_part(&part)?;
+            let tx_id_from_part = match self.ingest_part(&part) {
+                Ok(tx_id) => tx_id,
+                Err(error) => return Err(self.finish_with_error(error).await),
+            };
             if tx_id_from_part.is_some() {
                 tx_id = tx_id_from_part;
             }
@@ -295,7 +333,10 @@ impl ExecuteQueryStream {
             let collecting_index = self.next_index;
             match stream.message().await? {
                 Some(next) => {
-                    let tx_id_from_part = self.ingest_part(&next)?;
+                    let tx_id_from_part = match self.ingest_part(&next) {
+                        Ok(tx_id) => tx_id,
+                        Err(error) => return Err(self.finish_with_error(error).await),
+                    };
                     if tx_id_from_part.is_some() {
                         tx_id = tx_id_from_part;
                     }
@@ -516,6 +557,29 @@ mod tests {
         ));
         assert!(stream.finished);
         assert!(stream.grpc.is_none());
+    }
+
+    #[tokio::test]
+    async fn materialize_all_result_sets_drains_clean_status_errors() {
+        let mut stream =
+            ExecuteQueryStream::from_test_parts(vec![error_part(0), metadata_only_part(0)]);
+
+        let err = stream
+            .materialize_all_result_sets()
+            .await
+            .expect_err("expected part status error");
+
+        assert!(matches!(
+            err,
+            crate::grpc_wrapper::raw_errors::RawError::YdbStatus(_)
+        ));
+        assert!(
+            stream
+                .test_parts
+                .as_ref()
+                .is_some_and(|parts| parts.is_empty()),
+            "a terminal YDB status must drain the clean response before returning"
+        );
     }
 
     #[tokio::test]

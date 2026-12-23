@@ -230,16 +230,21 @@ impl<'a> QueryStream<'a> {
             Ok(v) => v,
             Err(err) => {
                 let ydb_err = YdbError::from(err);
-                self.stream.cancel();
-                self.handle_error(&ydb_err)?;
-                if matches!(
-                    &self.lifecycle,
-                    QueryStreamLifecycle::Active(QueryStreamOwner::Client(_))
-                ) && !ydb_err.requires_session_discard()
-                {
-                    return Err(ydb_err);
+                let reusable = !ydb_err.requires_session_discard() && !self.stream.in_progress();
+                if !reusable {
+                    self.stream.cancel();
                 }
-                self.lifecycle = QueryStreamLifecycle::Finished;
+                self.handle_error(&ydb_err)?;
+                if reusable
+                    && matches!(
+                        &self.lifecycle,
+                        QueryStreamLifecycle::Active(QueryStreamOwner::Client(_))
+                    )
+                {
+                    self.finish()?;
+                } else {
+                    self.lifecycle = QueryStreamLifecycle::Finished;
+                }
                 return Err(ydb_err);
             }
         };
@@ -348,7 +353,12 @@ async fn materialize_client_once(
             opened.session.release();
             convert_result_sets(raw_sets)
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            if !error.requires_session_discard() {
+                opened.session.release();
+            }
+            Err(error)
+        }
     }
 }
 

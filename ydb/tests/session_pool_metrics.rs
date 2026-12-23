@@ -203,6 +203,99 @@ async fn acquire_create_gauges_and_use_metrics() -> YdbResult<()> {
     Ok(())
 }
 
+/// Replies to the first two `ExecuteQuery` calls with a non-discard YDB status,
+/// then delegates to the default successful response.
+struct SchemeErrorHandler {
+    replies: FromHandlerToService,
+    remaining_errors: Mutex<usize>,
+}
+
+impl Handler for SchemeErrorHandler {
+    fn set_channel(&mut self, tx: FromHandlerToService) {
+        self.replies = tx;
+    }
+
+    fn handle(&self, incoming: Incoming) -> Option<Incoming> {
+        let Incoming::Query(QueryIncoming::ExecuteQuery(request, stream_id)) = incoming else {
+            return Some(incoming);
+        };
+        let mut remaining = self.remaining_errors.lock().expect("error count lock");
+        if *remaining == 0 {
+            return Some(Incoming::Query(QueryIncoming::ExecuteQuery(
+                request, stream_id,
+            )));
+        }
+        *remaining -= 1;
+        drop(remaining);
+        self.replies
+            .send(Reply::Query(QueryReply::ExecuteQuery {
+                stream_id,
+                part: status_part(StatusCode::SchemeError),
+            }))
+            .expect("mock response channel must remain open");
+        self.replies
+            .send(Reply::Query(QueryReply::ExecuteQueryClose { stream_id }))
+            .expect("mock response channel must remain open");
+        None
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn scheme_errors_release_session_without_transport_cancellation() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = SchemeErrorHandler {
+        replies: tokio::sync::mpsc::unbounded_channel().0,
+        remaining_errors: Mutex::new(2),
+    };
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client(&server, recorder).await?;
+    let mut query_client = client.query_client();
+
+    query_client
+        .exec("SELECT missing_table")
+        .await
+        .expect_err("one-shot query must return SCHEME_ERROR");
+    let mut stream = query_client.query("SELECT missing_table").await?;
+    stream
+        .next_result_set()
+        .await
+        .expect_err("streaming query must return SCHEME_ERROR");
+    drop(stream);
+    query_client.exec("SELECT 1").await?;
+
+    wait_for(|| {
+        gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", "idle") == 1.0
+    })
+    .await;
+    assert_eq!(
+        counter_value(&registry, "ydb_session_pool_sessions_created_total"),
+        1,
+        "both non-discard errors must return the same session to the pool"
+    );
+    assert_eq!(
+        counter_value_with_label(
+            &registry,
+            "ydb_session_pool_sessions_closed_total",
+            "reason",
+            "bad_session"
+        ),
+        0
+    );
+    assert_eq!(
+        counter_value_with_label(
+            &registry,
+            "ydb_grpc_requests_total",
+            "grpc_code",
+            "cancelled"
+        ),
+        0,
+        "a clean YDB status response must complete with gRPC OK, not local cancellation"
+    );
+
+    Ok(())
+}
+
 /// Replies to `ExecuteQuery` with a BAD_SESSION part, invalidating the pooled
 /// session the one-shot call leased.
 struct BadSessionHandler {
