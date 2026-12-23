@@ -3,7 +3,9 @@
 A long-running emulator of an active YDB client that drives **every metric
 series implemented in the SDK** (client counters, gRPC transport, session
 pool, query service) and exports them in Prometheus format on
-`http://localhost:9090/metrics` (override the port with `METRICS_PORT`).
+`http://localhost:9090/metrics` (override the port with `METRICS_PORT`). When
+overriding the port, also update `victoria/scrape.yml`, whose static scrape
+target does not expand environment variables.
 
 The stack ships with a Docker Compose file that starts a local YDB,
 VictoriaMetrics (scraping the example every 5 s), and Grafana with a
@@ -35,8 +37,28 @@ YDB_CONNECTION_STRING=grpc://localhost:2136/local cargo run --example metrics
 curl localhost:9090/metrics
 ```
 
-Shutdown: Ctrl+C or `kill -TERM`. Scenarios stop first, then the client is
-dropped, which emits `ydb_session_pool_sessions_closed_total{reason="shutdown"}`.
+Run one scenario by passing its number after Cargo's `--` separator, or display
+the complete CLI help:
+
+```bash
+# Run only the session-pool scenario
+cargo run --example metrics -- 2
+
+# Run only the script subscenario of the query scenario
+cargo run --example metrics -- 1 7
+
+# Show usage, scenario numbers, environment variables, and examples
+cargo run --example metrics -- --help
+```
+
+Without a scenario number, all four scenarios run concurrently as before.
+Scenario `1` without a subscenario number picks a random query subscenario on
+every tick. A second positional number selects one query subscenario and is
+rejected for scenarios `2`–`4`.
+
+Shutdown: Ctrl+C or `kill -TERM`. Scenarios share a 5 s grace period;
+unresponsive tasks are then aborted and awaited. The client is dropped last,
+which emits `ydb_session_pool_sessions_closed_total{reason="shutdown"}`.
 
 ## How it works
 
@@ -52,7 +74,9 @@ reconnect drivers carry
 burst driver uses `driver_name="metrics-example-burst"` and the same `app`
 label. The example opts into `MetricsDetail::Endpoints` to demonstrate
 per-endpoint gRPC series. SDK clients use aggregated `MetricsDetail::Basic`
-series without an `endpoint` label by default. Endpoint detail preserves every
+series without an `endpoint` label by default. Use the dashboard's **Driver**
+variable to select either `metrics-example` or `metrics-example-burst`; the
+default is `metrics-example`. Endpoint detail preserves every
 original address without a cap or overflow bucket. The connection pool owns
 each endpoint `Arc`; issued channels, calls, and streams retain it. After a
 successful discovery update removes a node, the SDK deletes its pool entry and
@@ -65,17 +89,37 @@ Duration histograms are exported with custom buckets
 in **seconds**. New series use the `_seconds` suffix; the two existing
 row-query-time histograms keep their names. The shared buckets span
 0.0005–60 s. Result rows are exact counts; result bytes are approximate u64
-counts. Both use their own buckets. Histograms render as
+counts. Both share the `RESULT_SIZE_BUCKETS` list. Histograms render as
 `<name>_bucket/_sum/_count`; the Grafana queries use `histogram_quantile`.
 
-Four independent scenario loops run with randomized 5 s – 3 min intervals:
+By default, four independent scenario loops run with randomized 5 s – 3 min
+intervals. Pass a scenario number from the **#** column to run only that loop:
 
-| Scenario | What it does | Metric series it moves |
-|----------|--------------|------------------------|
-| `scenarios/query.rs` | Each tick picks one of: parameterized `query_row`, a failing query against a missing table, `retry_tx` commit (upsert + count), `retry_tx` explicit rollback, materialized result set + multi-result-set stream, DDL create/drop, `execute_script` + poll + `fetch_script_results`, `explain`, a named `query_row` (`.with_name(...)`), a named failing query | Client counters + `ydb_row_query_time_histogram`; `ydb_query_operations_total{operation,result}`, `ydb_query_operation_duration_seconds`, `ydb_query_result_rows/bytes`, `ydb_query_errors_total`, `ydb_query_transactions_total`, `ydb_query_transaction_duration_seconds`; named variants `ydb_query_named_*{query_name}`; session pool acquire/use; every RPC in `ydb_grpc_requests_total` |
-| `scenarios/session_pool.rs` | Builds a dedicated `metrics-example-burst` driver with `with_session_pool(limit=5, warm_up=2, item_usage_limit=10, idle_ttl=30s)` and fires 10 parallel `query_row`s | `ydb_session_pool_sessions{state}`, `size_limit`, `pending_requests`, `acquire_total/seconds{result}`, `sessions_created_total`, `sessions_closed_total{reason}` (idle_ttl/usage_limit over time, shutdown at drop), `session_create_seconds`, `session_use_seconds` |
-| `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 messages, consumes them with commit (deadline-bounded), drops everything | `ydb_new_topic_client_counter`, `ydb_grpc_stream_messages_total{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_requests_total` |
-| `scenarios/reconnect.rs` | Builds a fresh driver and swaps it into the shared slot, dropping the old one (no public `stop()` on `Client`) | `ydb_new_client_counter`, `ydb_grpc_connections{state="connecting"\|"active"}`, `ydb_grpc_connection_establish_seconds{result="ok"}`, discovery RPCs, `sessions_closed_total{reason="shutdown"}` on the old driver |
+| # | Scenario | What it does | Metric series it moves |
+|---|----------|--------------|------------------------|
+| 1 | `scenarios/query.rs` | Each tick picks one of: parameterized `query_row`, a failing query against a missing table, `retry_tx` commit (upsert + count), `retry_tx` explicit rollback, materialized result set + multi-result-set stream, DDL create/drop, `execute_script` + poll + `fetch_script_results`, `explain`, a named `query_row` (`.with_name(...)`), a named failing query | Client counters + `ydb_row_query_time_histogram`; `ydb_query_operations_total{operation,result}`, `ydb_query_operation_duration_seconds`, `ydb_query_result_rows/bytes`, `ydb_query_errors_total`, `ydb_query_transactions_total`, `ydb_query_transaction_duration_seconds`; named variants `ydb_query_named_*{query_name}`; session pool acquire/use; every RPC in `ydb_grpc_requests_total` |
+| 2 | `scenarios/session_pool.rs` | Builds a dedicated `metrics-example-burst` driver with `with_session_pool(limit=5, warm_up=2, item_usage_limit=10, idle_ttl=30s)` and fires 10 parallel `query_row`s | `ydb_session_pool_sessions{state}`, `size_limit`, `pending_requests`, `acquire_total/seconds{result}`, `sessions_created_total`, `sessions_closed_total{reason}` (idle_ttl/usage_limit over time, shutdown at drop), `session_create_seconds`, `session_use_seconds` |
+| 3 | `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 messages, consumes them with commit (deadline-bounded), drops everything | `ydb_new_topic_client_counter`, `ydb_grpc_stream_messages_total{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_requests_total` |
+| 4 | `scenarios/reconnect.rs` | Builds a fresh driver and swaps it into the shared slot, dropping the old one (no public `stop()` on `Client`) | `ydb_new_client_counter`, `ydb_grpc_connections{state="connecting"\|"active"}`, `ydb_grpc_connection_establish_seconds{result="ok"}`, discovery RPCs, `sessions_closed_total{reason="shutdown"}` on the old driver |
+
+### Query subscenarios
+
+Pass the query scenario number `1`, followed by a subscenario number. For
+example, `cargo run --example metrics -- 1 7` repeatedly runs the script
+subscenario at randomized intervals.
+
+| # | Query subscenario |
+|---|-------------------|
+| 1 | Parameterized `query_row` |
+| 2 | Expected failing query against a missing table |
+| 3 | `retry_tx` with commit |
+| 4 | `retry_tx` with explicit rollback |
+| 5 | Materialized result set and multi-result-set stream |
+| 6 | DDL create/drop |
+| 7 | `execute_script`, polling, and `fetch_script_results` |
+| 8 | `explain` |
+| 9 | Named `query_row` |
+| 10 | Named failing query |
 
 The failing-query tick is a useful teaching point: the gRPC RPC succeeds
 (`grpc_code="ok"`), so only the query-service series move —
@@ -122,7 +166,7 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   cleanup does not emit an attach-stream closure.
 - **Query service:** `ydb_query_operations_total{transaction_name,operation=exec|query_row|query_result_set|query|execute_script|fetch_script_results|explain,result=ok|error}`,
   `ydb_query_operation_duration_seconds{transaction_name,operation}`,
-  `ydb_query_result_rows{transaction_name,operation}`, `ydb_query_result_bytes{transaction_name,operation}` (not emitted for explain),
+  `ydb_query_result_rows{transaction_name,operation}`, `ydb_query_result_bytes{transaction_name,operation}` (emitted only for operations returning result data, not `execute_script` or `explain`),
   `ydb_query_errors_total{transaction_name,operation,status_code}` (`CLIENT_ERROR` for client-side shape/conversion failures),
   `ydb_query_transactions_total{transaction_name,result=commit|rollback|error}`,
   `ydb_query_transaction_duration_seconds{transaction_name}`,

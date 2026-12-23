@@ -1,16 +1,17 @@
 //! Query-service scenarios: one-shot queries, failing queries, retried
 //! transactions (commit and rollback), streaming, DDL, and scripts.
 //!
-//! Each tick picks one scenario at random. The comments map every operation to
-//! the metric series it moves:
+//! Each tick runs the selected subscenario or picks one at random. The comments
+//! map every operation to the metric series it moves:
 //! - `ydb_client_query_row_counter`, `ydb_client_transaction_*_counter`,
 //!   `ydb_row_query_time_histogram` (seconds), `ydb_transaction_row_query_time_histogram`;
-//! - query service: `ydb_query_operations_total{operation,result}`,
-//!   `ydb_query_operation_duration_seconds{operation}` (seconds),
-//!   `ydb_query_result_rows` / `ydb_query_result_bytes{operation}` (u64),
-//!   `ydb_query_errors_total{operation,status_code}`,
-//!   `ydb_query_transactions_total{result}`, `ydb_query_transaction_duration_seconds`,
-//!   `ydb_query_transaction_retries_total{status_code}`;
+//! - query service: `ydb_query_operations_total{transaction_name,operation,result}`,
+//!   `ydb_query_operation_duration_seconds{transaction_name,operation}` (seconds),
+//!   `ydb_query_result_rows` / `ydb_query_result_bytes{transaction_name,operation}` (u64),
+//!   `ydb_query_errors_total{transaction_name,operation,status_code}`,
+//!   `ydb_query_transactions_total{transaction_name,result}`,
+//!   `ydb_query_transaction_duration_seconds{transaction_name}`,
+//!   `ydb_query_transaction_retries_total{transaction_name,status_code}`;
 //! - named queries (`.with_name(...)`): the same outcomes mirrored into
 //!   `ydb_query_named_operations_total{query_name,result}`,
 //!   `ydb_query_named_operation_duration_seconds{query_name}`,
@@ -36,8 +37,67 @@ const TABLE: &str = "metrics_example";
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_INTERVAL: Duration = Duration::from_secs(20);
 
-/// Pick one scenario per tick and run it against the current client.
-pub(crate) async fn run(client: SharedClient, cancel: CancellationToken) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(crate) enum QuerySubscenario {
+    QueryRow = 1,
+    FailingQuery = 2,
+    RetryTxCommit = 3,
+    RetryTxRollback = 4,
+    Stream = 5,
+    ExecDdl = 6,
+    Script = 7,
+    Explain = 8,
+    NamedQueryRow = 9,
+    NamedFailingQuery = 10,
+}
+
+impl QuerySubscenario {
+    const ALL: [Self; 10] = [
+        Self::QueryRow,
+        Self::FailingQuery,
+        Self::RetryTxCommit,
+        Self::RetryTxRollback,
+        Self::Stream,
+        Self::ExecDdl,
+        Self::Script,
+        Self::Explain,
+        Self::NamedQueryRow,
+        Self::NamedFailingQuery,
+    ];
+}
+
+pub(crate) fn parse_query_subscenario(value: &str) -> Result<QuerySubscenario, String> {
+    match value {
+        "1" => Ok(QuerySubscenario::QueryRow),
+        "2" => Ok(QuerySubscenario::FailingQuery),
+        "3" => Ok(QuerySubscenario::RetryTxCommit),
+        "4" => Ok(QuerySubscenario::RetryTxRollback),
+        "5" => Ok(QuerySubscenario::Stream),
+        "6" => Ok(QuerySubscenario::ExecDdl),
+        "7" => Ok(QuerySubscenario::Script),
+        "8" => Ok(QuerySubscenario::Explain),
+        "9" => Ok(QuerySubscenario::NamedQueryRow),
+        "10" => Ok(QuerySubscenario::NamedFailingQuery),
+        _ => Err(format!(
+            "expected a query subscenario number from 1 to 10, got {value:?}"
+        )),
+    }
+}
+
+fn tick_subscenario(selected: Option<QuerySubscenario>) -> QuerySubscenario {
+    selected.unwrap_or_else(|| {
+        let index = rand::thread_rng().gen_range(0..QuerySubscenario::ALL.len());
+        QuerySubscenario::ALL[index]
+    })
+}
+
+/// Pick the selected or a random subscenario per tick against the current client.
+pub(crate) async fn run(
+    client: SharedClient,
+    cancel: CancellationToken,
+    selected: Option<QuerySubscenario>,
+) {
     // One-time DDL so the transactional scenarios have a table to work with.
     if let Err(err) = ensure_table(&client.read().await.clone()).await {
         warn!(
@@ -51,18 +111,17 @@ pub(crate) async fn run(client: SharedClient, cancel: CancellationToken) {
             return;
         }
         let client = client.read().await.clone();
-        let tick = rand::thread_rng().gen_range(0..10);
-        let result = match tick {
-            0 => query_row_tick(&client).await,
-            1 => failing_query_tick(&client).await,
-            2 => retry_tx_commit_tick(&client).await,
-            3 => retry_tx_rollback_tick(&client).await,
-            4 => stream_tick(&client).await,
-            5 => exec_ddl_tick(&client).await,
-            6 => script_tick(&client).await,
-            7 => explain_tick(&client).await,
-            8 => named_query_row_tick(&client).await,
-            _ => named_failing_query_tick(&client).await,
+        let result = match tick_subscenario(selected) {
+            QuerySubscenario::QueryRow => query_row_tick(&client).await,
+            QuerySubscenario::FailingQuery => failing_query_tick(&client).await,
+            QuerySubscenario::RetryTxCommit => retry_tx_commit_tick(&client).await,
+            QuerySubscenario::RetryTxRollback => retry_tx_rollback_tick(&client).await,
+            QuerySubscenario::Stream => stream_tick(&client).await,
+            QuerySubscenario::ExecDdl => exec_ddl_tick(&client).await,
+            QuerySubscenario::Script => script_tick(&client).await,
+            QuerySubscenario::Explain => explain_tick(&client).await,
+            QuerySubscenario::NamedQueryRow => named_query_row_tick(&client).await,
+            QuerySubscenario::NamedFailingQuery => named_failing_query_tick(&client).await,
         };
         if let Err(err) = result {
             warn!(?err, "query scenario tick failed");
@@ -270,9 +329,8 @@ async fn named_failing_query_tick(client: &ydb::Client) -> YdbResult<()> {
 }
 
 /// Long-running script: start, poll until ready, paginate results.
-/// Moves: `ydb_query_operations_total{operation="execute_script"}` and
-/// `{operation="fetch_script_results"}` with their duration/rows/bytes
-/// histograms.
+/// Moves operation/duration histograms for both `execute_script` and
+/// `fetch_script_results`. Only `fetch_script_results` records rows/bytes.
 async fn script_tick(client: &ydb::Client) -> YdbResult<()> {
     use std::time::Instant;
 
@@ -327,4 +385,17 @@ async fn script_tick(client: &ydb::Client) -> YdbResult<()> {
 
     op_client.forget_operation(&op.id).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QuerySubscenario, tick_subscenario};
+
+    #[test]
+    fn selected_subscenario_is_used_instead_of_random_choice() {
+        assert_eq!(
+            tick_subscenario(Some(QuerySubscenario::Script)),
+            QuerySubscenario::Script
+        );
+    }
 }

@@ -115,10 +115,12 @@ impl QueryStream<'_> {
         if let Err(error) = self.apply_captured_transaction_id() {
             tracing::warn!(%error, "failed to capture transaction id while cancelling query stream");
         }
-        let error = YdbError::TransportGRPCStatus(Arc::new(tonic::Status::cancelled(
-            "query stream dropped before close",
-        )));
-        self.record_terminal(Err(&error));
+        if let Some(metrics) = self.terminal_metrics.take() {
+            let error = YdbError::TransportGRPCStatus(Arc::new(tonic::Status::cancelled(
+                "query stream dropped before close",
+            )));
+            metrics.record(Err(&error));
+        }
         self.stream.cancel();
         self.finish_cancelled_lifecycle();
     }

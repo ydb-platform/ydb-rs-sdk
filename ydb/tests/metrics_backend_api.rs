@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ydb::{Counter, Gauge, Histogram, MetricDescription, MetricLabel, MetricUnit, MetricsBackend};
+use ydb::{
+    ClientBuilder, Counter, Gauge, Histogram, MetricDescription, MetricLabel, MetricUnit,
+    MetricsBackend,
+};
 
 struct NoopHandle;
 
@@ -96,4 +99,13 @@ fn sdk_only_backend_works_through_trait_objects() {
     backend
         .register_histogram(&description, &labels)
         .record(1.0);
+}
+
+fn with_arc_backend(builder: ClientBuilder, backend: Arc<dyn MetricsBackend>) -> ClientBuilder {
+    builder.with_metrics_recorder(backend)
+}
+
+#[test]
+fn client_builder_accepts_arc_dyn_metrics_backend() {
+    let _accepts: fn(ClientBuilder, Arc<dyn MetricsBackend>) -> ClientBuilder = with_arc_backend;
 }

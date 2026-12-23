@@ -422,17 +422,26 @@ async fn listen_attach_stream(
         }
     };
 
-    observer.attach_stream_closed(reason);
+    finish_attach_stream(&health, reason, || observer.attach_stream_closed(reason));
+    if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
+        observer.node_shutdown(&identity.node_uri);
+    }
+}
+
+fn finish_attach_stream(
+    health: &SessionHealth,
+    reason: SessionPoolAttachStreamCloseReason,
+    notify: impl FnOnce(),
+) {
     // Preserve transport failures for the later close metric; every other terminal
-    // stream outcome makes the session generically broken.
+    // stream outcome makes the session generically broken. Publish terminal health
+    // before notifying observers so a concurrently returned lease cannot reuse it.
     if reason == SessionPoolAttachStreamCloseReason::Error {
         health.mark_keepalive_failed();
     } else {
         health.mark_broken();
     }
-    if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
-        observer.node_shutdown(&identity.node_uri);
-    }
+    notify();
 }
 
 #[cfg(test)]
@@ -453,6 +462,39 @@ mod tests {
             GrpcOptions::default(),
             Arc::new(DefaultMetricsRecorder::new()),
         )
+    }
+
+    #[test]
+    fn terminal_health_is_visible_before_attach_observer_runs() {
+        let health = Arc::new(SessionHealth::new());
+        let observer_health = health.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let listener = std::thread::spawn(move || {
+            finish_attach_stream(
+                &health,
+                SessionPoolAttachStreamCloseReason::Error,
+                move || {
+                    entered_tx
+                        .send(observer_health.close_cause())
+                        .expect("health observation must reach the test");
+                    resume_rx
+                        .recv()
+                        .expect("the test must release the blocked observer");
+                },
+            );
+        });
+
+        let observed = entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the attach observer must be entered");
+        resume_tx.send(()).expect("listener must still be blocked");
+        listener.join().expect("listener thread must not panic");
+        assert_eq!(
+            observed,
+            SessionCloseCause::KeepaliveFailed,
+            "a lease returned while the observer runs must already see terminal health"
+        );
     }
 
     #[test]

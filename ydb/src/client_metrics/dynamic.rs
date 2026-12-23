@@ -39,9 +39,9 @@ impl GrpcCodeKey {
         self == Self::Code(GrpcCode::Ok)
     }
 
-    pub(crate) fn label_value(self) -> String {
+    pub(crate) fn label_value(self) -> Option<String> {
         match self {
-            Self::Code(code) => code.as_label().to_string(),
+            Self::Code(code) => Some(code.as_label().to_string()),
             Self::Interned(id) => interning::resolve(id),
         }
     }
@@ -326,7 +326,7 @@ mod tests {
             GrpcCodeKey::Interned(interning::intern("exotic-code")),
             "unknown codes must be interned, not remapped"
         );
-        assert_eq!(key.label_value(), "exotic-code");
+        assert_eq!(key.label_value().as_deref(), Some("exotic-code"));
         assert!(!key.is_ok());
     }
 

@@ -5,6 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 use tonic::transport::Channel;
 
 pub(crate) type InterceptorResult<T> = std::result::Result<T, InterceptorError>;
@@ -23,6 +24,7 @@ pub(crate) struct InterceptedChannel {
     inner: Channel,
     interceptor: MultiInterceptor,
     endpoint_context: Arc<EndpointContext>,
+    readiness_started: Option<Instant>,
 }
 
 impl InterceptedChannel {
@@ -36,6 +38,36 @@ impl InterceptedChannel {
             inner: channel,
             interceptor,
             endpoint_context,
+            readiness_started: None,
+        }
+    }
+
+    fn track_poll_ready(
+        &mut self,
+        result: Poll<Result<(), InterceptorError>>,
+    ) -> Poll<Result<(), InterceptorError>> {
+        match result {
+            Poll::Pending => {
+                self.readiness_started.get_or_insert_with(Instant::now);
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => {
+                self.readiness_started = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.readiness_started.get_or_insert_with(Instant::now);
+                if let Some(started) = self.readiness_started.take() {
+                    // The generated client has not supplied the request path yet.
+                    self.endpoint_context.metrics.grpc_request(
+                        "unknown",
+                        "unknown",
+                        "unavailable",
+                        started.elapsed(),
+                    );
+                }
+                Poll::Ready(Err(error))
+            }
         }
     }
 }
@@ -46,9 +78,11 @@ impl tower::Service<InterceptorRequest> for InterceptedChannel {
     type Future = ChannelFuture;
 
     fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Self::Error>> {
-        self.inner
+        let result = self
+            .inner
             .poll_ready(cx)
-            .map_err(InterceptorError::Transport)
+            .map_err(InterceptorError::Transport);
+        self.track_poll_ready(result)
     }
 
     fn call(&mut self, mut req: InterceptorRequest) -> Self::Future {
@@ -235,3 +269,73 @@ impl Display for InterceptorError {
 }
 
 impl std::error::Error for InterceptorError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client_metrics::MetricsRecorder;
+    use crate::client_metrics::test_recorder::TestRecorder;
+
+    fn channel_with_recorder() -> (InterceptedChannel, Arc<TestRecorder>) {
+        let recorder = Arc::new(TestRecorder::new());
+        let endpoint: Arc<str> = Arc::from("host:2135");
+        let endpoint_context = Arc::new(EndpointContext {
+            metrics: recorder.grpc_endpoint(&endpoint),
+            endpoint,
+        });
+        let channel = tonic::transport::Endpoint::from_static("http://host:2135").connect_lazy();
+        (
+            InterceptedChannel::new(channel, MultiInterceptor::new(), endpoint_context),
+            recorder,
+        )
+    }
+
+    #[tokio::test]
+    async fn readiness_failure_records_unknown_rpc_exactly_once() {
+        let (mut channel, recorder) = channel_with_recorder();
+        assert!(channel.track_poll_ready(Poll::Pending).is_pending());
+
+        let result = channel.track_poll_ready(Poll::Ready(Err(InterceptorError::internal(
+            "test readiness failure",
+        ))));
+        assert!(matches!(result, Poll::Ready(Err(_))));
+
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(
+            recorder.counter_value_with_label(
+                "ydb_grpc_requests_total",
+                "grpc_code",
+                "unavailable"
+            ),
+            1
+        );
+        assert_eq!(
+            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            1
+        );
+        for label in ["service", "method"] {
+            assert_eq!(
+                recorder
+                    .label_of_last("ydb_grpc_requests_total", label)
+                    .as_deref(),
+                Some("unknown")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_readiness_does_not_record_an_rpc() {
+        let (mut channel, recorder) = channel_with_recorder();
+        assert!(channel.track_poll_ready(Poll::Pending).is_pending());
+        assert!(matches!(
+            channel.track_poll_ready(Poll::Ready(Ok(()))),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
+        assert_eq!(
+            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            0
+        );
+    }
+}

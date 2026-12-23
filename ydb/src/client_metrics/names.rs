@@ -33,7 +33,7 @@ pub(crate) const QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION: &str =
 pub(crate) const QUERY_ERRORS_TOTAL_DESCRIPTION: &str = "ydb query errors by operation and status";
 /// HELP text for `ydb_query_transaction_retries_total`.
 pub(crate) const QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION: &str =
-    "ydb query transaction retryable errors by status";
+    "ydb query transaction retries started, by previous error status";
 /// HELP text for `ydb_query_named_operations_total`.
 pub(crate) const QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION: &str =
     "ydb named query operations by result";

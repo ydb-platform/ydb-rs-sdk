@@ -12,3 +12,5 @@ ydb-grpc-helpers/target/
 .analysis/
 .superpowers/
 /docs/
+.agents/skills
+artifacts

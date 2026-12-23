@@ -146,9 +146,11 @@ impl MetricsBackend for BenchBackend {
     }
 }
 
+/// Labels for the outside-transaction named-query path.
 fn labels(query_name: &str) -> Vec<MetricLabel> {
     vec![
         MetricLabel::new("driver_name", DRIVER_NAME),
+        MetricLabel::new("transaction_name", ""),
         MetricLabel::new("query_name", query_name.to_string()),
         MetricLabel::new("result", "ok"),
     ]

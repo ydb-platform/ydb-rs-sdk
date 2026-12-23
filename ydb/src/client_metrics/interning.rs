@@ -77,16 +77,15 @@ pub(crate) fn intern(value: &str) -> usize {
 
 /// Materialize an owned copy of the string interned for `id`.
 ///
-/// Ids are only produced by [`intern`], so the fallback is unreachable in
-/// practice; it exists to keep the function total without panicking.
-pub(crate) fn resolve(id: usize) -> String {
+/// Returns `None` if the id violates the internal invariant that only [`intern`]
+/// produces ids. Callers must not substitute a plausible-looking label value.
+pub(crate) fn resolve(id: usize) -> Option<String> {
     interner()
         .values
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(id)
         .map(|value| value.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(test)]
@@ -110,7 +109,12 @@ mod tests {
     #[test]
     fn resolve_round_trips_interned_values() {
         let id = intern("interner-test://round-trip");
-        assert_eq!(&*resolve(id), "interner-test://round-trip");
+        assert_eq!(resolve(id).as_deref(), Some("interner-test://round-trip"));
+    }
+
+    #[test]
+    fn resolve_rejects_an_id_that_was_never_interned() {
+        assert_eq!(resolve(usize::MAX), None);
     }
 
     #[test]

@@ -32,6 +32,16 @@ fn close_count(recorder: &TestRecorder, reason: &str) -> u64 {
     recorder.counter_value_with_label("ydb_session_pool_sessions_closed_total", "reason", reason)
 }
 
+async fn wait_for_pending(recorder: &TestRecorder) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while recorder.gauge_value("ydb_session_pool_pending_requests") != 1.0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter must become pending before the shared deadline");
+}
+
 /// Expected metric state computed from the test's own operations, independent of
 /// the pool's internal counters.
 #[derive(Default)]
@@ -40,6 +50,19 @@ struct Ledger {
     active: f64,
     closed_pool_full: u64,
     closed_bad: u64,
+    closed_shutdown: u64,
+    created: u64,
+}
+
+impl Ledger {
+    fn closed(&self, reason: &str) -> u64 {
+        match reason {
+            "pool_full" => self.closed_pool_full,
+            "bad_session" => self.closed_bad,
+            "shutdown" => self.closed_shutdown,
+            _ => 0,
+        }
+    }
 }
 
 /// Assert the recorded metrics match the operation ledger.
@@ -70,27 +93,21 @@ fn assert_matches_ledger(recorder: &TestRecorder, ledger: &Ledger, limit: usize)
         "size limit gauge must match the configured limit"
     );
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "pool_full"
-        ),
-        ledger.closed_pool_full,
-        "pool_full closes must match the operation ledger"
+        recorder.counter_value("ydb_session_pool_sessions_created_total"),
+        ledger.created,
+        "created sessions must exactly match the operation ledger"
     );
+    for reason in crate::client_metrics::SessionPoolCloseReason::LABELS {
+        assert_eq!(
+            close_count(recorder, reason),
+            ledger.closed(reason),
+            "{reason} closes must exactly match the operation ledger"
+        );
+    }
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "bad_session"
-        ),
-        ledger.closed_bad,
-        "bad_session closes must match the operation ledger"
-    );
-    assert!(
-        recorder.counter_value("ydb_session_pool_sessions_created_total")
-            >= recorder.counter_value("ydb_session_pool_sessions_closed_total"),
-        "closed sessions must never exceed created sessions"
+        recorder.counter_value("ydb_session_pool_sessions_closed_total"),
+        ledger.closed_pool_full + ledger.closed_bad + ledger.closed_shutdown,
+        "total closes must exactly match the independent close-reason ledger"
     );
 }
 
@@ -147,6 +164,8 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
                 // Reuse moves a session from idle instead of creating one.
                 if ledger.idle > 0.0 {
                     ledger.idle -= 1.0;
+                } else {
+                    ledger.created += 1;
                 }
                 acquire_calls += 1;
             }
@@ -205,13 +224,23 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
         "acquire counter must cover all attempts"
     );
 
+    ledger.closed_shutdown += ledger.idle as u64;
+    ledger.idle = 0.0;
     drop(pool);
     assert_eq!(recorder.gauge_value("ydb_session_pool_sessions"), 0.0);
     assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 0.0);
     assert_eq!(
         recorder.counter_value("ydb_session_pool_sessions_created_total"),
+        ledger.created,
+        "pool teardown must preserve the exact created count"
+    );
+    for reason in crate::client_metrics::SessionPoolCloseReason::LABELS {
+        assert_eq!(close_count(&recorder, reason), ledger.closed(reason));
+    }
+    assert_eq!(
         recorder.counter_value("ydb_session_pool_sessions_closed_total"),
-        "pool teardown must leave the independent created/closed ledger balanced"
+        ledger.created,
+        "pool teardown must close every independently counted created session"
     );
 }
 
@@ -273,8 +302,7 @@ async fn pending_gauge_tracks_waiters_while_blocked() {
     let waiter_pool = pool.clone();
     let waiter = tokio::spawn(async move { waiter_pool.acquire_explicit().await });
 
-    // Let the waiter reach the semaphore wait.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_pending(&recorder).await;
     assert_eq!(
         recorder.gauge_value("ydb_session_pool_pending_requests"),
         1.0,
@@ -309,7 +337,7 @@ async fn cancelled_acquire_records_cancelled_and_clears_pending() {
         async move { pool.acquire_explicit().await }
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_for_pending(&recorder).await;
     assert_eq!(
         recorder.gauge_value("ydb_session_pool_pending_requests"),
         1.0
@@ -650,7 +678,7 @@ async fn two_pools_contribute_deltas_and_drop_independently() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parallel_mutations_keep_additive_gauges_consistent() {
     let (pool, recorder) = bench_pool(SessionPoolSettings::new().with_limit(4));
     let mut tasks = Vec::new();

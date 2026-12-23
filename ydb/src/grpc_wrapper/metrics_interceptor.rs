@@ -550,6 +550,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_failure_records_one_unavailable_request() {
+        use ydb_grpc::ydb_proto::query::CreateSessionRequest;
+        use ydb_grpc::ydb_proto::query::v1::query_service_client::QueryServiceClient;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let address = listener.local_addr().expect("read the local port");
+        drop(listener);
+        let endpoint = format!("http://{address}");
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .expect("valid local endpoint")
+            .connect_lazy();
+        let (interceptor, recorder, endpoint_context) = interceptor_with_recorder();
+        let channel = InterceptedChannel::new(channel, interceptor, endpoint_context);
+        let mut client = QueryServiceClient::new(channel);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.create_session(CreateSessionRequest::default()),
+        )
+        .await
+        .expect("readiness failure must complete before the test deadline");
+        assert!(result.is_err(), "a closed local port must reject the RPC");
+
+        assert_eq!(
+            recorder.counter_value_with_label(
+                "ydb_grpc_requests_total",
+                "grpc_code",
+                "unavailable"
+            ),
+            1
+        );
+        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(
+            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            1
+        );
+        for (label, expected) in [
+            ("service", "Ydb.Query.V1.QueryService"),
+            ("method", "CreateSession"),
+        ] {
+            assert_eq!(
+                recorder
+                    .label_of_last("ydb_grpc_requests_total", label)
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn request_path_and_labels_are_recorded_on_success() {
         let (interceptor, recorder, endpoint) = interceptor_with_recorder();
 

@@ -25,6 +25,22 @@ use backend::{CounterHandle, HistogramHandle};
 use dynamic::GrpcCodeKey;
 use interning::{intern, resolve};
 
+fn resolve_metric_label(id: usize, kind: &'static str) -> Option<String> {
+    let value = resolve(id);
+    if value.is_none() {
+        tracing::error!(id, kind, "failed to resolve interned metric label");
+    }
+    value
+}
+
+fn resolve_grpc_code(code: GrpcCodeKey) -> Option<String> {
+    let value = code.label_value();
+    if value.is_none() {
+        tracing::error!(?code, "failed to resolve interned gRPC status label");
+    }
+    value
+}
+
 /// Independent application-chosen labels for one query service operation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct QueryLabels<'a> {
@@ -901,11 +917,15 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_operation_handles(transaction_name);
             dynamic::cached(&handles.errors, (operation.index(), status_code), || {
+                let Some(status_code_label) = resolve_metric_label(status_code, "status_code")
+                else {
+                    return backend::noop_counter();
+                };
                 let labels = self.transaction_name_labels(
                     &handles.transaction_name,
                     vec![
                         MetricLabel::new("operation", QueryOperation::LABELS[operation.index()]),
-                        MetricLabel::new("status_code", resolve(status_code)),
+                        MetricLabel::new("status_code", status_code_label),
                     ],
                 );
                 self.names.counter(
@@ -923,11 +943,15 @@ impl MetricsRecorder for DefaultMetricsRecorder {
             &self.names.dynamic.query_errors,
             (operation.index(), status_code),
             || {
+                let Some(status_code_label) = resolve_metric_label(status_code, "status_code")
+                else {
+                    return backend::noop_counter();
+                };
                 let labels = self.transaction_name_labels(
                     "",
                     vec![
                         MetricLabel::new("operation", QueryOperation::LABELS[operation.index()]),
-                        MetricLabel::new("status_code", resolve(status_code)),
+                        MetricLabel::new("status_code", status_code_label),
                     ],
                 );
                 self.names.counter(
@@ -984,9 +1008,13 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_transaction_handles(transaction_name);
             dynamic::cached(&handles.retries, status_code, || {
+                let Some(status_code_label) = resolve_metric_label(status_code, "status_code")
+                else {
+                    return backend::noop_counter();
+                };
                 let labels = self.transaction_name_labels(
                     &handles.transaction_name,
-                    vec![MetricLabel::new("status_code", resolve(status_code))],
+                    vec![MetricLabel::new("status_code", status_code_label)],
                 );
                 self.names.counter(
                     "ydb_query_transaction_retries_total",
@@ -1000,9 +1028,12 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         }
 
         dynamic::cached(&self.names.dynamic.query_tx_retries, status_code, || {
+            let Some(status_code_label) = resolve_metric_label(status_code, "status_code") else {
+                return backend::noop_counter();
+            };
             let labels = self.transaction_name_labels(
                 "",
-                vec![MetricLabel::new("status_code", resolve(status_code))],
+                vec![MetricLabel::new("status_code", status_code_label)],
             );
             self.names.counter(
                 "ydb_query_transaction_retries_total",
@@ -1052,10 +1083,13 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         let handles = self.query_named_handles(transaction_name, query_name);
         let status_code = intern(status_code);
         dynamic::cached(&handles.errors, status_code, || {
+            let Some(status_code_label) = resolve_metric_label(status_code, "status_code") else {
+                return backend::noop_counter();
+            };
             let labels = self.query_name_labels(
                 &handles.transaction_name,
                 &handles.query_name,
-                vec![MetricLabel::new("status_code", resolve(status_code))],
+                vec![MetricLabel::new("status_code", status_code_label)],
             );
             self.names.counter(
                 "ydb_query_named_errors_total",
@@ -1149,10 +1183,17 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
                 .map(|partitions| &partitions.grpc_requests),
             (service, method, code),
             || {
+                let (Some(service_label), Some(method_label), Some(code_label)) = (
+                    resolve_metric_label(service, "service"),
+                    resolve_metric_label(method, "method"),
+                    resolve_grpc_code(code),
+                ) else {
+                    return backend::noop_counter();
+                };
                 let labels = self.grpc_labels(vec![
-                    MetricLabel::new("service", resolve(service)),
-                    MetricLabel::new("method", resolve(method)),
-                    MetricLabel::new("grpc_code", code.label_value()),
+                    MetricLabel::new("service", service_label),
+                    MetricLabel::new("method", method_label),
+                    MetricLabel::new("grpc_code", code_label),
                 ]);
                 self.names.counter(
                     "ydb_grpc_requests_total",
@@ -1173,9 +1214,15 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
                 .map(|partitions| &partitions.grpc_request_duration),
             (service, method),
             || {
+                let (Some(service_label), Some(method_label)) = (
+                    resolve_metric_label(service, "service"),
+                    resolve_metric_label(method, "method"),
+                ) else {
+                    return backend::noop_histogram();
+                };
                 let labels = self.grpc_labels(vec![
-                    MetricLabel::new("service", resolve(service)),
-                    MetricLabel::new("method", resolve(method)),
+                    MetricLabel::new("service", service_label),
+                    MetricLabel::new("method", method_label),
                 ]);
                 self.names.histogram(
                     "ydb_grpc_request_duration_seconds",
@@ -1193,8 +1240,10 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
                 self.partitions().map(|partitions| &partitions.grpc_errors),
                 code,
                 || {
-                    let labels =
-                        self.grpc_labels(vec![MetricLabel::new("grpc_code", code.label_value())]);
+                    let Some(code_label) = resolve_grpc_code(code) else {
+                        return backend::noop_counter();
+                    };
+                    let labels = self.grpc_labels(vec![MetricLabel::new("grpc_code", code_label)]);
                     self.names.counter(
                         "ydb_grpc_errors_total",
                         MetricUnit::Count,
@@ -1216,9 +1265,15 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
                 .map(|partitions| &partitions.grpc_stream_messages),
             (service, method, direction.index()),
             || {
+                let (Some(service_label), Some(method_label)) = (
+                    resolve_metric_label(service, "service"),
+                    resolve_metric_label(method, "method"),
+                ) else {
+                    return backend::noop_counter();
+                };
                 let labels = self.grpc_labels(vec![
-                    MetricLabel::new("service", resolve(service)),
-                    MetricLabel::new("method", resolve(method)),
+                    MetricLabel::new("service", service_label),
+                    MetricLabel::new("method", method_label),
                     MetricLabel::new("direction", direction.as_label()),
                 ]);
                 self.names.counter(

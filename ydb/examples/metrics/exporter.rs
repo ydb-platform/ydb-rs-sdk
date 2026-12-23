@@ -39,14 +39,15 @@ const RESULT_SIZE_BUCKETS: &[f64] = &[
 ///
 /// Binds `0.0.0.0` (not `127.0.0.1`) so the VictoriaMetrics container can
 /// scrape the endpoint via `host.docker.internal`.
-pub(crate) fn install() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn install() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let port = std::env::var("METRICS_PORT")
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(DEFAULT_METRICS_PORT);
 
+    let address = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     PrometheusBuilder::new()
-        .with_http_listener(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port))
+        .with_http_listener(address)
         // New duration series end in `_seconds`; the two existing histograms
         // predate that convention and are matched by their exact names.
         .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), DURATION_BUCKETS)?
@@ -76,5 +77,72 @@ pub(crate) fn install() -> Result<(), Box<dyn std::error::Error>> {
         )?
         .install()?;
 
-    Ok(())
+    Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn dashboard() -> Value {
+        serde_json::from_str(include_str!("grafana/dashboards/ydb-sdk-metrics.json"))
+            .expect("the provisioned dashboard must be valid JSON")
+    }
+
+    #[test]
+    fn duration_histogram_panels_use_seconds() {
+        let dashboard = dashboard();
+        for panel in dashboard["panels"].as_array().expect("panels array") {
+            let has_duration_target = panel["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    target["expr"]
+                        .as_str()
+                        .is_some_and(|expr| expr.contains("_seconds_bucket"))
+                })
+            });
+            if has_duration_target {
+                assert_eq!(
+                    panel["fieldConfig"]["defaults"]["unit"].as_str(),
+                    Some("s"),
+                    "duration panel {} must display seconds",
+                    panel["id"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_driver_variable_selects_both_scenarios() {
+        let dashboard = dashboard();
+        let variables = dashboard["templating"]["list"]
+            .as_array()
+            .expect("dashboard variables");
+        let driver = variables
+            .iter()
+            .find(|variable| variable["name"] == "driver")
+            .expect("driver dashboard variable");
+        assert_eq!(driver["type"], "query");
+        assert_eq!(driver["datasource"]["uid"], "victoria");
+        assert!(
+            driver["query"]["query"]
+                .as_str()
+                .is_some_and(|query| query.contains("label_values"))
+        );
+        assert_eq!(driver["current"]["value"], "metrics-example");
+
+        for panel in dashboard["panels"].as_array().expect("panels array") {
+            let Some(targets) = panel["targets"].as_array() else {
+                continue;
+            };
+            for target in targets {
+                let expr = target["expr"].as_str().expect("PromQL expression");
+                assert!(
+                    expr.contains("driver_name=~\"$driver\""),
+                    "panel {} must select the dashboard driver: {expr}",
+                    panel["id"]
+                );
+                assert!(!expr.contains("driver_name=\"metrics-example\""));
+            }
+        }
+    }
 }
