@@ -699,6 +699,7 @@
       "id": 33,
       "type": "timeseries",
       "title": "Transport errors rate by endpoint / code",
+      "description": "Includes expected cancellations when topic streams stop or reconnect/shutdown drops long-lived streams; cancelled alone does not mean application message loss.",
       "datasource": { "type": "prometheus", "uid": "victoria" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 108 },
       "fieldConfig": {
@@ -722,6 +723,7 @@
       "id": 34,
       "type": "timeseries",
       "title": "Stream messages rate by direction",
+      "description": "Physical gRPC envelopes, not application messages. Topic init and batches count separately; ExecuteQuery records received response parts only.",
       "datasource": { "type": "prometheus", "uid": "victoria" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 108 },
       "fieldConfig": {
@@ -745,6 +747,7 @@
       "id": 35,
       "type": "timeseries",
       "title": "Connections by endpoint / state",
+      "description": "Additive pool entries, not live sockets. Discovery and service pools can contribute separate active entries with the same endpoint label.",
       "datasource": { "type": "prometheus", "uid": "victoria" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 116 },
       "fieldConfig": {

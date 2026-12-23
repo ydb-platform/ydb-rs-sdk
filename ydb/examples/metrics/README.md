@@ -101,7 +101,7 @@ intervals. Pass a scenario number from the **#** column to run only that loop:
 |---|----------|--------------|------------------------|
 | 1 | `scenarios/query.rs` | Each tick picks one of: parameterized `query_row`, a failing query against a missing table, `retry_tx` commit (upsert + count), `retry_tx` explicit rollback, materialized result set + multi-result-set stream, DDL create/drop, `execute_script` + poll + `fetch_script_results`, `explain`, a named `query_row` (`.with_name(...)`), a named failing query | Client counters + `ydb_row_query_time_histogram`; `ydb_query_operations_total{operation,result}`, `ydb_query_operation_duration_seconds`, `ydb_query_result_rows/bytes`, `ydb_query_errors_total`, `ydb_query_transactions_total`, `ydb_query_transaction_duration_seconds`; named variants `ydb_query_named_*{query_name}`; session pool acquire/use; every RPC in `ydb_grpc_requests_total` |
 | 2 | `scenarios/session_pool.rs` | Builds a dedicated `metrics-example-burst` driver with `with_session_pool(limit=5, warm_up=2, item_usage_limit=10, idle_ttl=30s)`. Ten streams hold five leases and queue five callers for 20 s, then ten parallel `query_row`s run and the populated pool stays idle for 20 s | `ydb_session_pool_sessions{state}`, `size_limit`, `pending_requests`, `acquire_total/seconds{result}`, `sessions_created_total`, `sessions_closed_total{reason}` (idle_ttl/usage_limit over time, shutdown at drop), `session_create_seconds`, `session_use_seconds` |
-| 3 | `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 messages, consumes them with commit (deadline-bounded), drops everything | `ydb_new_topic_client_counter`, `ydb_grpc_stream_messages_total{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_requests_total` |
+| 3 | `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 application messages (batched into gRPC envelopes), consumes them with commit (deadline-bounded), drops everything | `ydb_new_topic_client_counter`, `ydb_grpc_stream_messages_total{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_requests_total` |
 | 4 | `scenarios/reconnect.rs` | Warms up the shared session pool, builds a fresh driver and swaps it into the shared slot, then waits 20 s for old-driver cleanup and several scrapes (no public `stop()` on `Client`) | `ydb_new_client_counter`, `ydb_grpc_connections{state="connecting"\|"active"}`, `ydb_grpc_connection_establish_seconds{result="ok"}`, discovery RPCs, `sessions_closed_total{reason="shutdown"}` on the old driver |
 
 ### Query subscenarios
@@ -126,6 +126,36 @@ subscenario at randomized intervals.
 The failing-query tick is a useful teaching point: the gRPC RPC succeeds
 (`grpc_code="ok"`), so only the query-service series move —
 `operations_total{result="error"}` and `errors_total{status_code=...}`.
+`explain` uses an implicit session without acquiring a pooled session, so its
+operation and duration series move without pool acquire/use observations.
+
+### Reading stream, connection, and graph series
+
+`ydb_grpc_stream_messages_total` counts physical gRPC messages, not application
+messages. Topic initialization and each write batch are separate wire envelopes,
+so five application messages can produce only two `StreamWrite` sent increments
+(init + one batch). `StreamRead` batches likewise need not match application
+message counts. `ExecuteQuery` records `direction="received"` for response
+parts; its unary request initiation is not a `direction="sent"` stream message.
+
+Topic `writer.stop()` and reader drop intentionally cancel their long-lived
+streams. The resulting `cancelled` transport increments are expected and do not
+indicate loss of the five acknowledged application messages. Best-effort topic
+pre-cleanup also calls `drop_topic` before creation; when no previous topic
+exists, the SDK's operation instrumentation logs the ignored NotFound error.
+This expected log is separate from message delivery.
+
+Connection and session-pool gauges are additive across pools that share the
+same recorder and labels. In particular, discovery and ordinary service RPCs
+can own different connection pools with the same endpoint label, so two active
+entries do not by themselves indicate a leak. Dropping a pool removes only its
+own contribution.
+
+VictoriaMetrics scrapes every 5 s. `rate()` needs prior samples, so a new series
+has an initial warmup gap. Stopping the exporter creates a real observation
+boundary, and VictoriaMetrics may mark the old series stale; these gaps are not
+missed intermediate scrapes. Use raw counters or `increase()` when diagnosing
+individual increments rather than treating warmup/restart gaps as data loss.
 
 `ydb_query_transaction_retries_total{transaction_name,status_code}` stays at zero under normal
 conditions — nothing retryable happens against a healthy local YDB. Stop the
