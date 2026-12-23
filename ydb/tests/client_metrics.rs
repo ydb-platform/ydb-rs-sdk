@@ -280,7 +280,7 @@ async fn query_row_increments_counter_metric() -> YdbResult<()> {
         "query_row() must increment the query_row counter by exactly 1"
     );
 
-    let _row2 = QueryExecutor::query_row(&mut qc, "SELECT 42 AS val").await?;
+    let _row2 = qc.query_row("SELECT 42 AS val").await?;
 
     assert_eq!(
         counter_value(&registry, "ydb_client_query_row_counter") - before,
@@ -344,7 +344,7 @@ async fn transaction_exec_increments_counter_metric() -> YdbResult<()> {
     client
         .query_client()
         .retry_tx(closure!(async |tx: &mut Transaction| {
-            QueryExecutor::exec(&mut *tx, "UPSERT INTO t (id, val) VALUES (2, 'y')").await?;
+            tx.exec("UPSERT INTO t (id, val) VALUES (2, 'y')").await?;
             Ok(())
         }))
         .await?;
@@ -469,7 +469,7 @@ async fn transaction_query_row_increments_counter_metric() -> YdbResult<()> {
     client
         .query_client()
         .retry_tx(closure!(async |tx: &mut Transaction| {
-            let _row = QueryExecutor::query_row(&mut *tx, "SELECT 43 AS val").await?;
+            let _row = tx.query_row("SELECT 43 AS val").await?;
             Ok(())
         }))
         .await?;

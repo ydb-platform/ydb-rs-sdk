@@ -526,6 +526,10 @@ macro_rules! impl_client_query_methods {
             &mut self,
             text: impl Into<String>,
         ) -> QueryRowBuilder<'_, Row, ClientOneShot> {
+            self.ctx
+                .metrics_recorder
+                .client_query_row_counter()
+                .increment(1);
             CallBuilder::new_client(&mut self.ctx, text.into())
         }
     };
@@ -534,6 +538,10 @@ macro_rules! impl_client_query_methods {
 macro_rules! impl_tx_query_methods {
     () => {
         pub fn exec(&mut self, text: impl Into<String>) -> ExecBuilder<'_, Interactive> {
+            self.ctx
+                .metrics_recorder
+                .client_transaction_exec_counter()
+                .increment(1);
             CallBuilder::new_tx(&mut self.ctx, text.into())
         }
 
@@ -552,6 +560,10 @@ macro_rules! impl_tx_query_methods {
             &mut self,
             text: impl Into<String>,
         ) -> QueryRowBuilder<'_, Row, Interactive> {
+            self.ctx
+                .metrics_recorder
+                .client_transaction_query_row_counter()
+                .increment(1);
             CallBuilder::new_tx(&mut self.ctx, text.into())
         }
     };

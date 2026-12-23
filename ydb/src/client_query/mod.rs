@@ -635,10 +635,6 @@ impl QueryExecutor for QueryClient {
     }
 
     fn query_row(&mut self, text: impl Into<String>) -> QueryRowBuilder<'_, Row, Self::Scope> {
-        self.ctx
-            .metrics_recorder
-            .client_query_row_counter()
-            .increment(1);
         QueryClient::query_row(self, text)
     }
 }
@@ -731,10 +727,6 @@ impl QueryExecutor for Transaction {
     type Scope = builders::Interactive;
 
     fn exec(&mut self, text: impl Into<String>) -> ExecBuilder<'_, Self::Scope> {
-        self.ctx
-            .metrics_recorder
-            .client_transaction_exec_counter()
-            .increment(1);
         Transaction::exec(self, text)
     }
 
@@ -747,10 +739,6 @@ impl QueryExecutor for Transaction {
     }
 
     fn query_row(&mut self, text: impl Into<String>) -> QueryRowBuilder<'_, Row, Self::Scope> {
-        self.ctx
-            .metrics_recorder
-            .client_transaction_query_row_counter()
-            .increment(1);
         Transaction::query_row(self, text)
     }
 }
