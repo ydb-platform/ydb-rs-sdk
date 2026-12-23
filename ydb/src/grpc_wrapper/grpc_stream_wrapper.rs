@@ -44,7 +44,7 @@ pub(crate) struct GrpcStreamMetricsBound {
 }
 
 impl GrpcStreamMetricsBound {
-    fn message(&self, direction: StreamDirection) {
+    pub(crate) fn message(&self, direction: StreamDirection) {
         self.metrics
             .grpc_stream_message(&self.service, &self.method, direction);
     }

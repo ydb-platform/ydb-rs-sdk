@@ -542,7 +542,7 @@ pub(super) async fn client_begin_stream_once(
                 .await?;
         let stream = client.execute_query(req).await.map_err(YdbError::from)?;
         return Ok(OpenedClientQueryStream {
-            stream: ExecuteQueryStream::new(stream),
+            stream,
             session: ClientQuerySession::ServerImplicit,
         });
     }
@@ -574,7 +574,7 @@ async fn open_pooled_query_stream(
         )?;
         req.concurrent_result_sets = concurrent_result_sets;
         let stream = client.execute_query(req).await.map_err(YdbError::from)?;
-        Ok(ExecuteQueryStream::new(stream))
+        Ok(stream)
     }
     .await;
 
@@ -785,13 +785,12 @@ pub(crate) async fn tx_begin_stream(
         let progress = &mut tx.active_mut()?.server_progress;
         debug_assert_eq!(progress.operation, TxOperationState::Ready);
         progress.operation = TxOperationState::InFlight;
-        let stream = tx
+        let mut stream = tx
             .active_mut()?
             .client
             .execute_query(request)
             .await
             .map_err(YdbError::from)?;
-        let mut stream = ExecuteQueryStream::new(stream);
         stream.prime_first_part().await?;
         if !stream.in_progress() {
             let error = YdbError::InternalError(

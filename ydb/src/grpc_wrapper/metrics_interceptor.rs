@@ -17,6 +17,7 @@ use crate::grpc_wrapper::runtime_interceptors::{
     InterceptorResult, RequestMetadata,
 };
 
+pub(crate) const QUERY_EXECUTE_PATH: &str = "/Ydb.Query.V1.QueryService/ExecuteQuery";
 pub(crate) const TOPIC_STREAM_READ_PATH: &str = "/Ydb.Topic.V1.TopicService/StreamRead";
 pub(crate) const TOPIC_STREAM_WRITE_PATH: &str = "/Ydb.Topic.V1.TopicService/StreamWrite";
 pub(crate) const COORDINATION_SESSION_PATH: &str =

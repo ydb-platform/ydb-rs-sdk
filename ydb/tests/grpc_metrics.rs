@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ydb::{
-    AccessTokenCredentials, ClientBuilder, QueryExecutor, TopicReaderOptions, YdbError, YdbResult,
+    AccessTokenCredentials, ClientBuilder, QueryExecutor, TopicReaderOptions, Transaction,
+    YdbError, YdbResult, closure,
 };
 use ydb_grpc::ydb_proto::topic::stream_read_message::from_client::ClientMessage as ReadFromClient;
 
 use crate::mock_server::handler::{Handler, Incoming};
 use crate::mock_server::metrics::*;
-use crate::mock_server::query::{QueryIncoming, QueryRowHandler};
+use crate::mock_server::query::{QueryIncoming, QueryRowHandler, TxQueryRowHandler};
 use crate::mock_server::server::MockServer;
 use crate::mock_server::topic::{TopicIncoming, builders};
 
@@ -212,6 +213,61 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
         "channel initialization must remain separate from the rejected RPC"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn grpc_stream_messages_total_on_execute_query() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = QueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client_with_endpoint_metrics(&server, recorder).await?;
+    let mut query_client = client.query_client();
+
+    let _row = query_client.query_row("SELECT 42 AS val").await?;
+    let mut stream = query_client.query("SELECT 42 AS val").await?;
+    assert!(stream.next_result_set().await?.is_some());
+    assert!(stream.next_result_set().await?.is_none());
+    stream.close().await?;
+
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_grpc_stream_messages_total",
+            &[("method", "ExecuteQuery"), ("direction", "received")]
+        ),
+        2,
+        "one-shot and streaming calls must each count one physical response part"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn grpc_stream_messages_total_on_primed_execute_query() -> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = TxQueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
+    let (server, _reply_tx) = MockServer::start(handler).await;
+    let client = make_client_with_endpoint_metrics(&server, recorder).await?;
+
+    client
+        .query_client()
+        .retry_tx(closure!(async |tx: &mut Transaction| {
+            let _row = tx.query_row("SELECT 42 AS val").await?;
+            Ok(())
+        }))
+        .await?;
+
+    assert_eq!(
+        counter_value_with_labels(
+            &registry,
+            "ydb_grpc_stream_messages_total",
+            &[("method", "ExecuteQuery"), ("direction", "received")]
+        ),
+        2,
+        "the primed part and the materialized part must be counted once each"
+    );
     Ok(())
 }
 

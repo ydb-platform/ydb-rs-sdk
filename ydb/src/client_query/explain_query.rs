@@ -17,7 +17,6 @@ use crate::grpc_wrapper::raw_query_service::client::RawQueryClient;
 use crate::grpc_wrapper::raw_query_service::execute_query::{
     RawExecMode, RawExecuteQueryRequest, RawQueryStatsPlan,
 };
-use crate::grpc_wrapper::raw_query_service::stream::ExecuteQueryStream;
 use crate::traces::helpers::ensure_len_string;
 
 use super::exec::ClientExecContext;
@@ -84,7 +83,7 @@ async fn explain_query_once(
     let mut req = RawExecuteQueryRequest::new("", text, HashMap::new(), None, false)?;
     req.exec_mode = RawExecMode::Explain;
 
-    let mut stream = ExecuteQueryStream::new(client.execute_query(req).await?);
+    let mut stream = client.execute_query(req).await?;
     // Drains the stream and checks every part's status. EXPLAIN sends no result sets, so the
     // returned vector is empty; the plan arrives as stream metadata.
     stream.materialize_all_result_sets().await?;

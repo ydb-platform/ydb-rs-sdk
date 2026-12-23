@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use crate::client_metrics::StreamDirection;
+use crate::grpc_wrapper::grpc_stream_wrapper::GrpcStreamMetricsBound;
 use crate::grpc_wrapper::raw_errors::RawResult;
 use crate::grpc_wrapper::raw_query_service::execute_query::{
     RawQueryStatsPlan, append_rows_from_part, check_part, plan_from_part, stats_from_part,
@@ -30,6 +32,7 @@ pub(crate) struct ExecuteQueryStream {
     finished: bool,
     stats: Option<Duration>,
     plan: Option<RawQueryStatsPlan>,
+    stream_metrics: Option<GrpcStreamMetricsBound>,
     #[cfg(test)]
     test_parts: Option<Vec<ExecuteQueryResponsePart>>,
     #[cfg(test)]
@@ -43,7 +46,10 @@ impl Drop for ExecuteQueryStream {
 }
 
 impl ExecuteQueryStream {
-    pub fn new(stream: tonic::Streaming<ExecuteQueryResponsePart>) -> Self {
+    pub fn new(
+        stream: tonic::Streaming<ExecuteQueryResponsePart>,
+        stream_metrics: Option<GrpcStreamMetricsBound>,
+    ) -> Self {
         Self {
             grpc: Some(stream),
             next_index: 0,
@@ -52,6 +58,7 @@ impl ExecuteQueryStream {
             finished: false,
             stats: None,
             plan: None,
+            stream_metrics,
             #[cfg(test)]
             test_parts: None,
             #[cfg(test)]
@@ -70,6 +77,7 @@ impl ExecuteQueryStream {
             finished: false,
             stats: None,
             plan: None,
+            stream_metrics: None,
             test_parts: Some(parts),
             test_close_error: None,
         }
@@ -116,6 +124,19 @@ impl ExecuteQueryStream {
         Ok(tx_id)
     }
 
+    async fn grpc_message(
+        stream: &mut tonic::Streaming<ExecuteQueryResponsePart>,
+        metrics: Option<&GrpcStreamMetricsBound>,
+    ) -> RawResult<Option<ExecuteQueryResponsePart>> {
+        let part = stream.message().await?;
+        if part.is_some()
+            && let Some(metrics) = metrics
+        {
+            metrics.message(StreamDirection::Received);
+        }
+        Ok(part)
+    }
+
     async fn recv_part(&mut self) -> RawResult<Option<ExecuteQueryResponsePart>> {
         if self.finished {
             return Ok(None);
@@ -134,7 +155,7 @@ impl ExecuteQueryStream {
             };
         }
         match self.grpc.as_mut() {
-            Some(stream) => match stream.message().await? {
+            Some(stream) => match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
                 Some(part) => Ok(Some(part)),
                 None => {
                     self.finished = true;
@@ -234,7 +255,7 @@ impl ExecuteQueryStream {
         let Some(stream) = self.grpc.as_mut() else {
             return Ok(());
         };
-        match stream.message().await? {
+        match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
             Some(part) => {
                 if let Err(error) = self.ingest_part(&part) {
                     return Err(self.finish_with_error(error).await);
@@ -262,23 +283,25 @@ impl ExecuteQueryStream {
                 part
             } else {
                 match self.grpc.as_mut() {
-                    Some(stream) => match stream.message().await? {
-                        Some(part) => part,
-                        None => {
-                            self.finished = true;
-                            if rows.is_empty() && columns.is_empty() {
-                                return Ok(None);
+                    Some(stream) => {
+                        match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
+                            Some(part) => part,
+                            None => {
+                                self.finished = true;
+                                if rows.is_empty() && columns.is_empty() {
+                                    return Ok(None);
+                                }
+                                return Ok(Some((
+                                    RawResultSet {
+                                        columns,
+                                        rows,
+                                        truncated,
+                                    },
+                                    tx_id,
+                                )));
                             }
-                            return Ok(Some((
-                                RawResultSet {
-                                    columns,
-                                    rows,
-                                    truncated,
-                                },
-                                tx_id,
-                            )));
                         }
-                    },
+                    }
                     None => {
                         self.finished = true;
                         return Ok(None);
@@ -331,7 +354,7 @@ impl ExecuteQueryStream {
 
             let stream = self.grpc.as_mut().expect("grpc stream");
             let collecting_index = self.next_index;
-            match stream.message().await? {
+            match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
                 Some(next) => {
                     let tx_id_from_part = match self.ingest_part(&next) {
                         Ok(tx_id) => tx_id,

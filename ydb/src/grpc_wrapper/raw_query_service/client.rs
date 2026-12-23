@@ -1,6 +1,7 @@
 use tracing::instrument;
 
 use crate::grpc_wrapper::grpc_limits::WithGrpcMaxMessageSize;
+use crate::grpc_wrapper::grpc_stream_wrapper::GrpcStreamMetrics;
 use crate::grpc_wrapper::raw_errors::RawError;
 use crate::grpc_wrapper::raw_errors::RawResult;
 use crate::grpc_wrapper::raw_query_service::execute_query::RawExecuteQueryRequest;
@@ -11,6 +12,7 @@ use crate::grpc_wrapper::raw_query_service::fetch_script_results::{
     RawFetchScriptResultsRequest, parse_response,
 };
 use crate::grpc_wrapper::raw_query_service::status::check_status;
+use crate::grpc_wrapper::raw_query_service::stream::ExecuteQueryStream;
 use crate::grpc_wrapper::raw_query_service::transaction_control::{
     RawTxMode, tx_settings_for_mode,
 };
@@ -19,8 +21,7 @@ use crate::grpc_wrapper::runtime_interceptors::InterceptedChannel;
 use ydb_grpc::ydb_proto::query::v1::query_service_client::QueryServiceClient;
 use ydb_grpc::ydb_proto::query::{
     AttachSessionRequest, BeginTransactionRequest, CommitTransactionRequest, CreateSessionRequest,
-    DeleteSessionRequest, ExecuteQueryRequest, ExecuteQueryResponsePart,
-    RollbackTransactionRequest, SessionState,
+    DeleteSessionRequest, ExecuteQueryRequest, RollbackTransactionRequest, SessionState,
 };
 
 /// gRPC metadata: enable server-side session balancing on CreateSession.
@@ -33,6 +34,7 @@ pub(crate) struct CreateSessionResult {
 
 pub(crate) struct RawQueryClient {
     service: QueryServiceClient<InterceptedChannel>,
+    stream_metrics: Option<GrpcStreamMetrics>,
 }
 
 impl WithGrpcMaxMessageSize for RawQueryClient {
@@ -41,6 +43,11 @@ impl WithGrpcMaxMessageSize for RawQueryClient {
             .service
             .max_decoding_message_size(bytes)
             .max_encoding_message_size(bytes);
+        self
+    }
+
+    fn with_stream_metrics(mut self, metrics: GrpcStreamMetrics) -> Self {
+        self.stream_metrics = Some(metrics);
         self
     }
 }
@@ -55,6 +62,7 @@ impl RawQueryClient {
     pub fn new(service: InterceptedChannel) -> Self {
         Self {
             service: QueryServiceClient::new(service),
+            stream_metrics: None,
         }
     }
 
@@ -62,12 +70,18 @@ impl RawQueryClient {
     pub async fn execute_query(
         &mut self,
         req: RawExecuteQueryRequest,
-    ) -> RawResult<tonic::Streaming<ExecuteQueryResponsePart>> {
+    ) -> RawResult<ExecuteQueryStream> {
+        let stream_metrics = self.stream_metrics.as_ref().map(|metrics| {
+            metrics.bind(crate::grpc_wrapper::metrics_interceptor::QUERY_EXECUTE_PATH)
+        });
         let response = self
             .service
             .execute_query(ExecuteQueryRequest::from(req))
             .await?;
-        Ok(response.into_inner())
+        Ok(ExecuteQueryStream::new(
+            response.into_inner(),
+            stream_metrics,
+        ))
     }
 
     #[instrument(name = "ydb.grpc.ExecuteScript", skip_all, fields(db.system.name = "ydb"), err)]
