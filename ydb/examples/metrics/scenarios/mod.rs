@@ -18,8 +18,33 @@ pub(crate) async fn sleep_jittered(
     max: Duration,
 ) -> bool {
     let secs = rand::thread_rng().gen_range(min.as_secs()..=max.as_secs());
+    sleep_observable(cancel, Duration::from_secs(secs)).await
+}
+
+/// Keep a metric state observable until the duration elapses or shutdown starts.
+pub(crate) async fn sleep_observable(cancel: &CancellationToken, duration: Duration) -> bool {
     tokio::select! {
         _ = cancel.cancelled() => false,
-        _ = tokio::time::sleep(Duration::from_secs(secs)) => true,
+        _ = tokio::time::sleep(duration) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn observation_sleep_completes_or_stops_on_cancellation() {
+        let cancel = CancellationToken::new();
+        assert!(
+            sleep_observable(&cancel, Duration::from_millis(1)).await,
+            "an uninterrupted observation window must complete"
+        );
+
+        cancel.cancel();
+        assert!(
+            !sleep_observable(&cancel, Duration::from_secs(60)).await,
+            "cancellation must interrupt an observation window immediately"
+        );
     }
 }

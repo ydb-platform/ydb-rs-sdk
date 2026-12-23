@@ -3,8 +3,10 @@
 //!
 //! A dedicated short-lived driver is built with `Client::with_session_pool`
 //! (the shared driver keeps its default pool so other scenarios stay
-//! unaffected). Ten concurrent `query_row` calls against a pool of five push
-//! the acquire path and the pool lifecycle through their paces:
+//! unaffected). Ten streaming queries first hold five session leases while five
+//! callers wait, making `active` and `pending_requests` observable. Ten
+//! concurrent `query_row` calls then exercise the one-shot acquire path before
+//! the populated pool remains idle for several scrapes:
 //! - `ydb_session_pool_sessions{state="idle"|"active"|"creating"}` gauges,
 //!   `ydb_session_pool_size_limit`, `ydb_session_pool_pending_requests`;
 //! - `ydb_session_pool_acquire_total{result}` +
@@ -22,14 +24,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use ydb::{SessionPoolSettings, YdbError, YdbResult};
+use ydb::{Client, SessionPoolSettings, YdbError, YdbResult};
 
 use crate::build_client;
-use crate::scenarios::sleep_jittered;
+use crate::scenarios::{sleep_jittered, sleep_observable};
 
 const BURST_SIZE: usize = 10;
+const POOL_LIMIT: usize = 5;
+const OBSERVATION_WINDOW: Duration = Duration::from_secs(20);
+const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -38,17 +44,17 @@ pub(crate) async fn run(connection_string: String, cancel: CancellationToken) {
         if !sleep_jittered(&cancel, MIN_INTERVAL, MAX_INTERVAL).await {
             return;
         }
-        if let Err(err) = burst(&connection_string).await {
+        if let Err(err) = burst(&connection_string, &cancel).await {
             warn!(?err, "session pool burst failed");
         }
     }
 }
 
-async fn burst(connection_string: &str) -> YdbResult<()> {
+async fn burst(connection_string: &str, cancel: &CancellationToken) -> YdbResult<()> {
     let client = build_client(connection_string, "metrics-example-burst")
         .await?
         .with_session_pool(SessionPoolSettings {
-            limit: 5,
+            limit: POOL_LIMIT,
             warm_up: 2,
             item_usage_limit: 10,
             idle_ttl: Duration::from_secs(30),
@@ -57,21 +63,102 @@ async fn burst(connection_string: &str) -> YdbResult<()> {
         .await?;
     let client = Arc::new(client);
 
+    hold_leases_for_scrape(&client, cancel).await?;
+    query_row_burst(&client).await?;
+
+    // Leave the populated pool idle long enough for several 5 s scrapes.
+    sleep_observable(cancel, OBSERVATION_WINDOW).await;
+
+    // Dropping the driver shuts its pool down (reason="shutdown").
+    drop(client);
+    Ok(())
+}
+
+/// Hold five drained-but-open streams while five more callers wait for a lease.
+/// This makes `active=5` and `pending_requests=5` visible to Prometheus instead
+/// of completing the whole burst between two scrapes.
+async fn hold_leases_for_scrape(client: &Arc<Client>, cancel: &CancellationToken) -> YdbResult<()> {
+    let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();
+    let (release_tx, release_rx) = watch::channel(false);
     let mut tasks = Vec::with_capacity(BURST_SIZE);
     for _ in 0..BURST_SIZE {
-        let client = Arc::clone(&client);
+        let client = Arc::clone(client);
+        let ready_tx = ready_tx.clone();
+        let release_rx = release_rx.clone();
         tasks.push(tokio::spawn(async move {
-            let mut qc = client.query_client();
-            qc.query_row("SELECT 1 AS one").await
+            let mut query_client = client.query_client();
+            let mut stream = query_client.query("SELECT 1 AS one").await?;
+            while stream.next_result_set().await?.is_some() {}
+            ready_tx.send(()).map_err(|err| {
+                YdbError::Custom(format!("burst readiness notification failed: {err}"))
+            })?;
+            wait_for_release(release_rx).await?;
+            stream.close().await
         }));
     }
+    drop(ready_tx);
 
+    let hold_result: YdbResult<()> = async {
+        for _ in 0..POOL_LIMIT {
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                ready = tokio::time::timeout(STREAM_OPEN_TIMEOUT, ready_rx.recv()) => {
+                    match ready {
+                        Ok(Some(())) => {}
+                        Ok(None) => {
+                            return Err(YdbError::Custom(
+                                "burst stream workers stopped before filling the pool".to_string(),
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(YdbError::Custom(
+                                "timed out waiting for burst streams to fill the pool".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        sleep_observable(cancel, OBSERVATION_WINDOW).await;
+        Ok(())
+    }
+    .await;
+
+    // The watch value is persistent, so even callers that acquire a lease only
+    // after the first five are released observe the same release signal.
+    let _ = release_tx.send(true);
+    let join_result = join_tasks(tasks).await;
+    hold_result?;
+    join_result
+}
+
+async fn wait_for_release(mut release: watch::Receiver<bool>) -> YdbResult<()> {
+    loop {
+        if *release.borrow_and_update() {
+            return Ok(());
+        }
+        release.changed().await.map_err(|err| {
+            YdbError::Custom(format!("burst release channel closed unexpectedly: {err}"))
+        })?;
+    }
+}
+
+async fn query_row_burst(client: &Arc<Client>) -> YdbResult<()> {
+    let mut tasks = Vec::with_capacity(BURST_SIZE);
+    for _ in 0..BURST_SIZE {
+        let client = Arc::clone(client);
+        tasks.push(tokio::spawn(async move {
+            let mut query_client = client.query_client();
+            query_client.query_row("SELECT 1 AS one").await
+        }));
+    }
+    join_tasks(tasks).await
+}
+
+async fn join_tasks<T>(tasks: Vec<tokio::task::JoinHandle<YdbResult<T>>>) -> YdbResult<()> {
     for task in tasks {
         task.await
             .map_err(|err| YdbError::Custom(format!("burst task join failed: {err}")))??;
     }
-
-    // Dropping the driver shuts its pool down (reason="shutdown").
-    drop(client);
     Ok(())
 }
