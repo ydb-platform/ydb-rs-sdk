@@ -6,6 +6,7 @@
 //! insertion. Basic detail uses a separate aggregated map and never retains an
 //! endpoint address.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -13,53 +14,49 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::grpc_wrapper::metrics_interceptor::GrpcCode;
 
 use super::backend::{CounterHandle, GaugeHandle, HistogramHandle};
-use super::interning;
 
-/// Cache key component for the `grpc_code` label: the closed gRPC status set
-/// as a discriminant, with an interned fallback for values outside it.
-///
-/// The SDK itself only passes codes from [`GrpcCode::as_label`], so the common
-/// path never interns; the fallback keeps arbitrary caller-supplied codes
-/// correct.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum GrpcCodeKey {
-    Code(GrpcCode),
-    Interned(usize),
+// Path caches use the canonical Arc<str> values returned by parse_grpc_path.
+// Nested maps provide borrowed &str lookups without constructing Arc keys on hit.
+// The leaf key mirrors the remaining label set: duration has no grpc_code and
+// therefore uses `()`, while stream messages use the direction index.
+type GrpcMethodCache<K, H> = HashMap<Arc<str>, HashMap<K, H>>;
+
+pub(crate) struct GrpcPathCache<K, H> {
+    services: HashMap<Arc<str>, GrpcMethodCache<K, H>>,
 }
 
-impl GrpcCodeKey {
-    pub(crate) fn from_label(label: &str) -> Self {
-        match GrpcCode::from_label(label) {
-            Some(code) => Self::Code(code),
-            None => Self::Interned(interning::intern(label)),
-        }
-    }
-
-    pub(crate) fn is_ok(self) -> bool {
-        self == Self::Code(GrpcCode::Ok)
-    }
-
-    pub(crate) fn label_value(self) -> Option<String> {
-        match self {
-            Self::Code(code) => Some(code.as_label().to_string()),
-            Self::Interned(id) => interning::resolve(id),
+impl<K, H> Default for GrpcPathCache<K, H> {
+    fn default() -> Self {
+        Self {
+            services: HashMap::new(),
         }
     }
 }
 
-// One key type per series, exactly mirroring its label set apart from the
-// endpoint, which is the outer key of EndpointSeriesCache. Series with different
-// label sets must not share a key: `ydb_grpc_request_duration_seconds` has no
-// `grpc_code` label.
-pub(crate) type GrpcRequestsKey = (usize, usize, GrpcCodeKey);
-pub(crate) type GrpcRequestDurationKey = (usize, usize);
-pub(crate) type GrpcErrorsKey = GrpcCodeKey;
-pub(crate) type GrpcStreamMessagesKey = (usize, usize, usize);
-pub(crate) type GrpcConnectionsKey = usize;
-pub(crate) type GrpcConnectionEstablishKey = bool;
+impl<K, H> GrpcPathCache<K, H>
+where
+    K: Eq + Hash,
+{
+    fn get(&self, service: &str, method: &str, leaf: &K) -> Option<&H> {
+        self.services.get(service)?.get(method)?.get(leaf)
+    }
+
+    fn insert(&mut self, service: Arc<str>, method: Arc<str>, leaf: K, handle: H) {
+        self.services
+            .entry(service)
+            .or_default()
+            .entry(method)
+            .or_default()
+            .insert(leaf, handle);
+    }
+}
+
+pub(crate) type GrpcRequestsCache = GrpcPathCache<GrpcCode, CounterHandle>;
+pub(crate) type GrpcRequestDurationCache = GrpcPathCache<(), HistogramHandle>;
+pub(crate) type GrpcStreamMessagesCache = GrpcPathCache<usize, CounterHandle>;
 pub(crate) type QueryOperationKey = usize;
-pub(crate) type QueryErrorsKey = (usize, usize);
-pub(crate) type QueryTransactionRetriesKey = usize;
+pub(crate) type QueryErrorsKey = (usize, &'static str);
+pub(crate) type QueryTransactionRetriesKey = &'static str;
 
 /// All handles owned by one canonical transaction/query-name pair. Duration and
 /// result sizes are registered with the entry; result and status variants are
@@ -69,7 +66,7 @@ pub(crate) struct QueryNamedHandles {
     pub(crate) query_name: Arc<str>,
     pub(crate) operations: RwLock<HashMap<usize, CounterHandle>>,
     pub(crate) duration: HistogramHandle,
-    pub(crate) errors: RwLock<HashMap<usize, CounterHandle>>,
+    pub(crate) errors: RwLock<HashMap<&'static str, CounterHandle>>,
     pub(crate) result_rows: HistogramHandle,
     pub(crate) result_bytes: HistogramHandle,
 }
@@ -106,33 +103,33 @@ pub(crate) struct QueryTerminalHandles {
 
 /// Handles for one gRPC metric family, partitioned by endpoint only in
 /// [`MetricsDetail::Endpoints`](super::MetricsDetail::Endpoints) mode.
-pub(crate) type EndpointPartition<K, H> = Arc<RwLock<HashMap<K, H>>>;
+pub(crate) type EndpointPartition<C> = Arc<RwLock<C>>;
 
-pub(crate) struct EndpointSeriesCache<K, H> {
-    aggregated: HashMap<K, H>,
-    endpoints: HashMap<Arc<str>, EndpointPartition<K, H>>,
+pub(crate) struct EndpointSeriesCache<C> {
+    aggregated: C,
+    endpoints: HashMap<Arc<str>, EndpointPartition<C>>,
 }
 
-impl<K, H> Default for EndpointSeriesCache<K, H> {
+impl<C: Default> Default for EndpointSeriesCache<C> {
     fn default() -> Self {
         Self {
-            aggregated: HashMap::new(),
+            aggregated: C::default(),
             endpoints: HashMap::new(),
         }
     }
 }
 
 macro_rules! define_grpc_dynamic_caches {
-    ($( $field:ident => ($key:ty, $handle:ty) ),+ $(,)?) => {
+    ($( $field:ident => $cache:ty ),+ $(,)?) => {
         /// The six gRPC families share endpoint partitioning and discovery cleanup.
         #[derive(Default)]
         pub(crate) struct GrpcDynamicCaches {
-            $(pub(crate) $field: RwLock<EndpointSeriesCache<$key, $handle>>),+
+            $(pub(crate) $field: RwLock<EndpointSeriesCache<$cache>>),+
         }
 
         /// Detachable per-endpoint partitions retained by in-flight operations.
         pub(crate) struct GrpcEndpointPartitions {
-            $(pub(crate) $field: EndpointPartition<$key, $handle>),+
+            $(pub(crate) $field: EndpointPartition<$cache>),+
         }
 
         impl GrpcDynamicCaches {
@@ -154,12 +151,12 @@ macro_rules! define_grpc_dynamic_caches {
 
 // One list drives cache ownership, partition construction, and discovery purge.
 define_grpc_dynamic_caches! {
-    grpc_requests => (GrpcRequestsKey, CounterHandle),
-    grpc_request_duration => (GrpcRequestDurationKey, HistogramHandle),
-    grpc_errors => (GrpcErrorsKey, CounterHandle),
-    grpc_stream_messages => (GrpcStreamMessagesKey, CounterHandle),
-    grpc_connections => (GrpcConnectionsKey, GaugeHandle),
-    grpc_connection_establish => (GrpcConnectionEstablishKey, HistogramHandle),
+    grpc_requests => GrpcRequestsCache,
+    grpc_request_duration => GrpcRequestDurationCache,
+    grpc_errors => HashMap<GrpcCode, CounterHandle>,
+    grpc_stream_messages => GrpcStreamMessagesCache,
+    grpc_connections => HashMap<usize, GaugeHandle>,
+    grpc_connection_establish => HashMap<bool, HistogramHandle>,
 }
 
 /// Handle caches for the dynamic series (runtime string labels), stored inside
@@ -168,19 +165,21 @@ define_grpc_dynamic_caches! {
 #[derive(Default)]
 pub(crate) struct DynamicCaches {
     pub(crate) grpc: GrpcDynamicCaches,
-    /// `ydb_query_errors_total` keyed by (operation index, interned status code).
+    /// `ydb_query_errors_total` keyed by (operation index, static status code).
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
-    /// `ydb_query_transaction_retries_total` keyed by interned status code.
+    /// `ydb_query_transaction_retries_total` keyed by static status code.
     pub(crate) query_tx_retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
     /// One CLOCK cache and budget for all transaction/query-name combinations.
     pub(crate) query_handles: super::query_names::QueryHandleCache,
 }
 
 /// Shared lock and double-check implementation for dynamic handle maps and caches.
-pub(crate) fn cached_in<C, K, H>(
+/// The owned key is constructed only after both lookups miss.
+pub(crate) fn cached_in<C, Q: ?Sized, K, H>(
     cache: &RwLock<C>,
-    key: K,
-    get: impl Fn(&C, &K) -> Option<H>,
+    lookup_key: &Q,
+    owned_key: impl FnOnce() -> K,
+    get: impl Fn(&C, &Q) -> Option<H>,
     insert: impl FnOnce(&mut C, K, H),
     build: impl FnOnce() -> H,
 ) -> H
@@ -191,7 +190,7 @@ where
         &cache
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        &key,
+        lookup_key,
     ) {
         return hit;
     }
@@ -199,25 +198,31 @@ where
     let mut cache = cache
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(hit) = get(&cache, &key) {
+    if let Some(hit) = get(&cache, lookup_key) {
         return hit;
     }
+    let key = owned_key();
     let handle = build();
     insert(&mut cache, key, handle.clone());
     handle
 }
 
-/// Cached handle lookup: a read lock on hit; on miss, build the handle under
-/// the write lock with a double-check, because another thread may have
-/// inserted the same series while this thread waited.
-pub(crate) fn cached<K, H>(cache: &RwLock<HashMap<K, H>>, key: K, build: impl FnOnce() -> H) -> H
+/// Cached handle lookup with a borrowed key on both hit and double-check paths.
+pub(crate) fn cached<K, Q, H>(
+    cache: &RwLock<HashMap<K, H>>,
+    key: &Q,
+    owned_key: impl FnOnce() -> K,
+    build: impl FnOnce() -> H,
+) -> H
 where
-    K: Copy + Eq + Hash,
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
     H: Clone,
 {
     cached_in(
         cache,
         key,
+        owned_key,
         |map, key| map.get(key).cloned(),
         |map, key, handle| {
             map.insert(key, handle);
@@ -227,18 +232,21 @@ where
 }
 
 /// Look up a Basic-mode handle without retaining an endpoint address.
-pub(crate) fn cached_aggregated<K, H>(
-    cache: &RwLock<EndpointSeriesCache<K, H>>,
-    key: K,
+pub(crate) fn cached_aggregated<K, Q, H>(
+    cache: &RwLock<EndpointSeriesCache<HashMap<K, H>>>,
+    key: &Q,
+    owned_key: impl FnOnce() -> K,
     build: impl FnOnce() -> H,
 ) -> H
 where
-    K: Copy + Eq + Hash,
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
     H: Clone,
 {
     cached_in(
         cache,
         key,
+        owned_key,
         |cache, key| cache.aggregated.get(key).cloned(),
         |cache, key, handle| {
             cache.aggregated.insert(key, handle);
@@ -247,12 +255,58 @@ where
     )
 }
 
+fn cached_path<K, H>(
+    cache: &RwLock<GrpcPathCache<K, H>>,
+    service: &Arc<str>,
+    method: &Arc<str>,
+    leaf: K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Copy + Eq + Hash,
+    H: Clone,
+{
+    let lookup = (service.as_ref(), method.as_ref(), leaf);
+    cached_in(
+        cache,
+        &lookup,
+        || (Arc::clone(service), Arc::clone(method), leaf),
+        |cache, key| cache.get(key.0, key.1, &key.2).cloned(),
+        |cache, key, handle| cache.insert(key.0, key.1, key.2, handle),
+        build,
+    )
+}
+
+fn cached_path_aggregated<K, H>(
+    cache: &RwLock<EndpointSeriesCache<GrpcPathCache<K, H>>>,
+    service: &Arc<str>,
+    method: &Arc<str>,
+    leaf: K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Copy + Eq + Hash,
+    H: Clone,
+{
+    let lookup = (service.as_ref(), method.as_ref(), leaf);
+    cached_in(
+        cache,
+        &lookup,
+        || (Arc::clone(service), Arc::clone(method), leaf),
+        |cache, key| cache.aggregated.get(key.0, key.1, &key.2).cloned(),
+        |cache, key, handle| {
+            cache.aggregated.insert(key.0, key.1, key.2, handle);
+        },
+        build,
+    )
+}
+
 /// Return the shared handle partition for an endpoint. Active operations keep
 /// this `Arc` after discovery removes the partition from the recorder's index.
-pub(crate) fn endpoint_partition_or_insert<K, H>(
-    cache: &RwLock<EndpointSeriesCache<K, H>>,
+pub(crate) fn endpoint_partition_or_insert<C: Default>(
+    cache: &RwLock<EndpointSeriesCache<C>>,
     endpoint: &Arc<str>,
-) -> EndpointPartition<K, H> {
+) -> EndpointPartition<C> {
     if let Some(hit) = cache
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -274,10 +328,30 @@ pub(crate) fn endpoint_partition_or_insert<K, H>(
 
 /// Use a previously bound partition in Endpoints mode or the aggregated Basic
 /// cache otherwise. A detached partition never re-enters the shared index.
-pub(crate) fn cached_with_partition<K, H>(
-    cache: &RwLock<EndpointSeriesCache<K, H>>,
-    partition: Option<&EndpointPartition<K, H>>,
-    key: K,
+pub(crate) fn cached_with_partition<K, Q, H>(
+    cache: &RwLock<EndpointSeriesCache<HashMap<K, H>>>,
+    partition: Option<&EndpointPartition<HashMap<K, H>>>,
+    key: &Q,
+    owned_key: impl FnOnce() -> K,
+    build: impl FnOnce() -> H,
+) -> H
+where
+    K: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+    H: Clone,
+{
+    match partition {
+        Some(partition) => cached(partition, key, owned_key, build),
+        None => cached_aggregated(cache, key, owned_key, build),
+    }
+}
+
+pub(crate) fn cached_path_with_partition<K, H>(
+    cache: &RwLock<EndpointSeriesCache<GrpcPathCache<K, H>>>,
+    partition: Option<&EndpointPartition<GrpcPathCache<K, H>>>,
+    service: &Arc<str>,
+    method: &Arc<str>,
+    leaf: K,
     build: impl FnOnce() -> H,
 ) -> H
 where
@@ -285,13 +359,13 @@ where
     H: Clone,
 {
     match partition {
-        Some(partition) => cached(partition, key, build),
-        None => cached_aggregated(cache, key, build),
+        Some(partition) => cached_path(partition, service, method, leaf, build),
+        None => cached_path_aggregated(cache, service, method, leaf, build),
     }
 }
 
 /// Remove only endpoint-partitioned handles; aggregated Basic handles remain.
-pub(crate) fn remove_endpoint<K, H>(cache: &RwLock<EndpointSeriesCache<K, H>>, endpoint: &str) {
+pub(crate) fn remove_endpoint<C>(cache: &RwLock<EndpointSeriesCache<C>>, endpoint: &str) {
     cache
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -304,29 +378,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grpc_code_key_uses_discriminant_for_known_labels() {
-        assert_eq!(
-            GrpcCodeKey::from_label("ok"),
-            GrpcCodeKey::Code(GrpcCode::Ok)
+    fn cached_arc_str_hit_uses_borrowed_lookup_without_constructing_an_owned_key() {
+        let cache = RwLock::new(HashMap::<Arc<str>, CounterHandle>::new());
+        let first = cached(
+            &cache,
+            "shared-service",
+            || Arc::from("shared-service"),
+            crate::client_metrics::backend::noop_counter,
         );
-        assert_eq!(
-            GrpcCodeKey::from_label("unavailable"),
-            GrpcCodeKey::Code(GrpcCode::Unavailable)
+
+        let key_constructed = std::sync::atomic::AtomicBool::new(false);
+        let second = cached(
+            &cache,
+            "shared-service",
+            || {
+                key_constructed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Arc::from("shared-service")
+            },
+            || panic!("a cache hit must not build another handle"),
         );
-        assert!(GrpcCodeKey::from_label("ok").is_ok());
-        assert!(!GrpcCodeKey::from_label("unavailable").is_ok());
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!key_constructed.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
-    fn grpc_code_key_interns_unknown_labels_round_trip() {
-        let key = GrpcCodeKey::from_label("exotic-code");
-        assert_eq!(
-            key,
-            GrpcCodeKey::Interned(interning::intern("exotic-code")),
-            "unknown codes must be interned, not remapped"
+    fn grpc_path_hit_reuses_handles_without_cloning_path_keys() {
+        let cache = RwLock::new(GrpcRequestsCache::default());
+        let service: Arc<str> = Arc::from("shared-service");
+        let method: Arc<str> = Arc::from("shared-method");
+        let first = cached_path(
+            &cache,
+            &service,
+            &method,
+            GrpcCode::Ok,
+            crate::client_metrics::backend::noop_counter,
         );
-        assert_eq!(key.label_value().as_deref(), Some("exotic-code"));
-        assert!(!key.is_ok());
+        let service_references = Arc::strong_count(&service);
+        let method_references = Arc::strong_count(&method);
+
+        let second = cached_path(&cache, &service, &method, GrpcCode::Ok, || {
+            panic!("a cache hit must not build another handle")
+        });
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(Arc::strong_count(&service), service_references);
+        assert_eq!(Arc::strong_count(&method), method_references);
     }
 
     #[test]
@@ -336,10 +433,15 @@ mod tests {
 
         let handles: Vec<_> = (0..5)
             .map(|_| {
-                cached(&cache, 7, || {
-                    registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    crate::client_metrics::backend::noop_counter()
-                })
+                cached(
+                    &cache,
+                    &7,
+                    || 7,
+                    || {
+                        registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        crate::client_metrics::backend::noop_counter()
+                    },
+                )
             })
             .collect();
 

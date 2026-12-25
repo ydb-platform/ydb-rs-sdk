@@ -84,7 +84,12 @@ each endpoint `Arc`; issued channels, calls, and streams retain it. After a
 successful discovery update removes a node, the SDK deletes its pool entry and
 six dynamic-cache partitions. Active operations finish through detached
 handles, releasing the last SDK reference when they complete. An external
-backend may retain the already registered series.
+backend may retain the already registered series. gRPC service/method handles
+use canonical `Arc<str>` path values directly, with borrowed nested-map lookups
+on cache hits. The process-wide canonical path cache holds at most 256 entries;
+additional paths are parsed without caching. gRPC status keys use a closed enum
+and YDB query status keys use static strings, so no process-global string
+interner is needed.
 
 Duration histograms are exported with custom buckets
 (`PrometheusBuilder::set_buckets_for_metric`): all SDK durations are recorded

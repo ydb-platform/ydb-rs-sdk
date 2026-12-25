@@ -210,6 +210,6 @@ mod noop {
     }
 }
 
+pub(crate) use noop::NoopMetricsBackend;
 #[cfg(test)]
-pub(crate) use noop::noop_gauge;
-pub(crate) use noop::{NoopMetricsBackend, noop_counter, noop_histogram};
+pub(crate) use noop::{noop_counter, noop_gauge, noop_histogram};

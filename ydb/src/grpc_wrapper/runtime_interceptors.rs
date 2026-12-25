@@ -59,10 +59,12 @@ impl InterceptedChannel {
                 self.readiness_started.get_or_insert_with(Instant::now);
                 if let Some(started) = self.readiness_started.take() {
                     // The generated client has not supplied the request path yet.
+                    let (service, method) =
+                        super::metrics_interceptor::parse_grpc_path("/unknown/unknown");
                     self.endpoint_context.metrics.grpc_request(
-                        "unknown",
-                        "unknown",
-                        "unavailable",
+                        &service,
+                        &method,
+                        super::metrics_interceptor::GrpcCode::Unavailable,
                         started.elapsed(),
                     );
                 }

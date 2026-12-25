@@ -54,7 +54,7 @@ impl CallMeta {
         self.endpoint_context.metrics.grpc_request(
             &self.service,
             &self.method,
-            code.as_label(),
+            code,
             self.start.elapsed(),
         );
     }
@@ -197,24 +197,12 @@ macro_rules! define_grpc_codes {
         }
 
         impl GrpcCode {
-            #[cfg(test)]
-            const ALL: &'static [Self] = &[$(Self::$variant),+];
-
             pub(crate) fn as_label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label),+
                 }
             }
 
-            /// Inverse of [`Self::as_label`], for mapping label strings back to
-            /// the closed code set (used by the metric handle caches). Returns
-            /// `None` for values outside the set.
-            pub(crate) fn from_label(label: &str) -> Option<Self> {
-                match label {
-                    $($label => Some(Self::$variant),)+
-                    _ => None,
-                }
-            }
         }
 
         impl From<tonic::Code> for GrpcCode {
@@ -283,42 +271,70 @@ fn grpc_status_from_http_status(status: http::StatusCode) -> GrpcCode {
     }
 }
 
-/// Lazily initialized process-wide cache of canonical label values.
-type InternCache<T> = OnceLock<RwLock<HashMap<String, T>>>;
+const GRPC_PATH_CACHE_CAPACITY: usize = 256;
 
-/// Return the canonical value for `key`, allocating the key only on a read miss.
-///
-/// The write-side `entry` preserves the first value installed by racing callers.
-/// Poisoned locks are recovered without changing the interning guarantee.
-fn intern_cached<T: Clone>(cache: &InternCache<T>, key: &str, init: impl FnOnce() -> T) -> T {
-    let cache = cache.get_or_init(|| RwLock::new(HashMap::new()));
+/// Bounded process-wide cache of canonical path label values.
+type CanonicalGrpcPath = (Arc<str>, Arc<str>);
+
+struct PathCache {
+    entries: RwLock<HashMap<String, CanonicalGrpcPath>>,
+}
+
+impl PathCache {
+    fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+fn parse_uncached_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
+    let mut segments = path.trim_start_matches('/').split('/').rev();
+    let method = segments.next().unwrap_or("unknown");
+    let service = segments.next().unwrap_or("unknown");
+    (Arc::from(service), Arc::from(method))
+}
+
+fn parse_grpc_path_with_cache(cache: &PathCache, path: &str) -> (Arc<str>, Arc<str>) {
     if let Some(hit) = cache
+        .entries
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(key)
+        .get(path)
         .cloned()
     {
         return hit;
     }
 
-    cache
+    let parsed = parse_uncached_grpc_path(path);
+    let mut entries = cache
+        .entries
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key.to_string())
-        .or_insert_with(init)
-        .clone()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // A racing caller may have installed this path while this thread waited.
+    if let Some(hit) = entries.get(path) {
+        return hit.clone();
+    }
+    if entries.len() >= GRPC_PATH_CACHE_CAPACITY {
+        return parsed;
+    }
+    entries.insert(path.to_string(), parsed.clone());
+    parsed
 }
 
-/// Interned `(service, method)` pair for a gRPC path, shared by request and
-/// stream-message metrics so both expose identical canonical labels.
+/// Canonical `(service, method)` pair for a gRPC path, shared by request and
+/// stream-message metrics while the path remains in the bounded cache.
 pub(crate) fn parse_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
-    static CACHE: InternCache<(Arc<str>, Arc<str>)> = OnceLock::new();
-    intern_cached(&CACHE, path, || {
-        let mut segments = path.trim_start_matches('/').split('/').rev();
-        let method = segments.next().unwrap_or("unknown");
-        let service = segments.next().unwrap_or("unknown");
-        (Arc::from(service), Arc::from(method))
-    })
+    static CACHE: OnceLock<PathCache> = OnceLock::new();
+    parse_grpc_path_with_cache(CACHE.get_or_init(PathCache::new), path)
 }
 
 #[cfg(test)]
@@ -1029,7 +1045,7 @@ mod tests {
         );
     }
 
-    fn run_concurrent_interning<T, F>(intern: F) -> Vec<T>
+    fn run_concurrent<T, F>(parse: F) -> Vec<T>
     where
         T: Send,
         F: Fn() -> T + Sync,
@@ -1040,23 +1056,25 @@ mod tests {
             let handles: Vec<_> = (0..THREADS)
                 .map(|_| {
                     let barrier = &barrier;
-                    let intern = &intern;
+                    let parse = &parse;
                     scope.spawn(move || {
                         barrier.wait();
-                        intern()
+                        parse()
                     })
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|handle| handle.join().expect("interning thread must not panic"))
+                .map(|handle| handle.join().expect("path parsing thread must not panic"))
                 .collect()
         })
     }
 
     #[test]
-    fn concurrent_path_interning_returns_one_canonical_arc_pair() {
-        let paths = run_concurrent_interning(|| parse_grpc_path("/concurrent.Service/Execute"));
+    fn concurrent_path_cache_returns_one_canonical_arc_pair() {
+        let cache = PathCache::new();
+        let paths =
+            run_concurrent(|| parse_grpc_path_with_cache(&cache, "/concurrent.Service/Execute"));
         for (service, method) in &paths[1..] {
             assert!(Arc::ptr_eq(&paths[0].0, service));
             assert!(Arc::ptr_eq(&paths[0].1, method));
@@ -1064,15 +1082,71 @@ mod tests {
     }
 
     #[test]
-    fn path_parsing_and_interning() {
-        let (service, method) = parse_grpc_path("/ydb.api.v1.QueryService/ExecuteQuery");
+    fn path_parsing_uses_canonical_arc_pair_on_hit() {
+        let cache = PathCache::new();
+        let path = "/ydb.api.v1.QueryService/ExecuteQuery";
+        let (service, method) = parse_grpc_path_with_cache(&cache, path);
         assert_eq!(&*service, "ydb.api.v1.QueryService");
         assert_eq!(&*method, "ExecuteQuery");
 
-        // Second parse hits the cache and must return the same interned values.
-        let (service2, method2) = parse_grpc_path("/ydb.api.v1.QueryService/ExecuteQuery");
+        let (service2, method2) = parse_grpc_path_with_cache(&cache, path);
         assert!(Arc::ptr_eq(&service, &service2));
         assert!(Arc::ptr_eq(&method, &method2));
+    }
+
+    #[test]
+    fn path_cache_bounds_unique_paths_and_preserves_uncached_parsing() {
+        let cache = PathCache::new();
+        for index in 0..GRPC_PATH_CACHE_CAPACITY + 32 {
+            let path = format!("/overflow.Service{index}/Execute{index}");
+            let (service, method) = parse_grpc_path_with_cache(&cache, &path);
+            assert_eq!(service.as_ref(), format!("overflow.Service{index}"));
+            assert_eq!(method.as_ref(), format!("Execute{index}"));
+        }
+        assert_eq!(cache.len(), GRPC_PATH_CACHE_CAPACITY);
+
+        let overflow = format!(
+            "/overflow.Service{}/Execute{}",
+            GRPC_PATH_CACHE_CAPACITY, GRPC_PATH_CACHE_CAPACITY
+        );
+        let first = parse_grpc_path_with_cache(&cache, &overflow);
+        let second = parse_grpc_path_with_cache(&cache, &overflow);
+        assert_eq!(first, second);
+        assert!(!Arc::ptr_eq(&first.0, &second.0));
+        assert!(!Arc::ptr_eq(&first.1, &second.1));
+
+        let cached_path = "/overflow.Service0/Execute0";
+        let cached = parse_grpc_path_with_cache(&cache, cached_path);
+        let cached_again = parse_grpc_path_with_cache(&cache, cached_path);
+        assert!(Arc::ptr_eq(&cached.0, &cached_again.0));
+        assert!(Arc::ptr_eq(&cached.1, &cached_again.1));
+    }
+
+    #[test]
+    fn concurrent_path_cache_never_exceeds_capacity() {
+        const THREADS: usize = 16;
+        const PATHS_PER_THREAD: usize = 32;
+        let cache = PathCache::new();
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let cache = &cache;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for index in 0..PATHS_PER_THREAD {
+                        let unique = thread * PATHS_PER_THREAD + index;
+                        let path = format!("/concurrent.Service{unique}/Execute{unique}");
+                        let (service, method) = parse_grpc_path_with_cache(cache, &path);
+                        assert_eq!(service.as_ref(), format!("concurrent.Service{unique}"));
+                        assert_eq!(method.as_ref(), format!("Execute{unique}"));
+                    }
+                });
+            }
+        });
+
+        assert_eq!(cache.len(), GRPC_PATH_CACHE_CAPACITY);
     }
 
     #[test]
@@ -1105,13 +1179,5 @@ mod tests {
             GrpcCode::from(tonic::Code::from_bytes(b"99")),
             GrpcCode::Unknown
         );
-    }
-
-    #[test]
-    fn grpc_code_from_label_round_trips() {
-        for &code in GrpcCode::ALL {
-            assert_eq!(GrpcCode::from_label(code.as_label()), Some(code));
-        }
-        assert_eq!(GrpcCode::from_label("not-a-grpc-code"), None);
     }
 }

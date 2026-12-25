@@ -1,28 +1,30 @@
 //! CPU cost of dynamic metric series access: backend registration on every
 //! emission versus cached SDK counter handles.
 //!
-//! Both paths emit the same named-query counter series —
-//! `ydb_query_named_operations_total` with `driver_name + query_name + result`
-//! labels — into the same minimal in-memory [`MetricsBackend`], round-robin over
-//! a growing number of unique query names.
+//! Both paths emit the same gRPC request counter series —
+//! `ydb_grpc_requests_total` with `driver_name + endpoint + service + method +
+//! grpc_code` labels — into the same minimal in-memory [`MetricsBackend`],
+//! round-robin over a growing number of unique service/method pairs.
 //!
-//! * `register_per_emission` — every emission materializes owned label values
-//!   and calls `register_counter` on the backend.
-//! * `cached_handles` — one counter handle per canonical query-name string is
-//!   registered up front and retained behind the SDK's two cache levels. Each
-//!   emission clones the query entry after a borrowed read-locked string lookup,
-//!   then clones its result counter after a second read-locked lookup before the
-//!   atomic increment, matching `query_named_operation`. The backend sees exactly
-//!   one registration per unique label combination (asserted below before timing).
-//!   Working sets never exceed the SDK capacity of 1000 entries; CLOCK eviction
-//!   and re-registration are covered by unit tests rather than this benchmark.
+//! * `register_per_emission` — every emission materializes owned path label
+//!   values and calls `register_counter` on the backend.
+//! * `cached_handles` — one counter handle per canonical label combination is
+//!   registered up front and retained in nested `Arc<str>` service/method maps
+//!   with a closed numeric gRPC-code leaf. Each emission performs one borrowed
+//!   read-locked lookup and clones only the counter handle before the atomic
+//!   increment, matching the steady-state dynamic-cache access. The backend sees
+//!   exactly one registration per unique label combination (asserted below
+//!   before timing).
 //!
-//! The backend hands out atomic-backed counters behind a map lookup, modeling
-//! what an exporter does per `register_counter`; per-increment work is identical
-//! for both paths, so the measured difference is the access strategy. The
-//! benchmark uses only the public backend API and does not expose SDK-internal
-//! recorder types. It measures the counter-emission path; duration and result
-//! size histograms are outside its scope.
+//! The benchmark receives canonical path `Arc<str>` values directly. Parsing,
+//! the bounded 256-entry canonical path cache, endpoint partitioning, and cache
+//! eviction are covered by unit tests and are outside this measurement. The
+//! backend hands out atomic-backed counters behind a map lookup, modeling what
+//! an exporter does per `register_counter`; per-increment work is identical for
+//! both paths, so the measured difference is the access strategy. The benchmark
+//! uses only the public backend API and does not expose SDK-internal recorder or
+//! gRPC-status types. Duration, error, and stream-message series are outside its
+//! scope.
 //!
 //! Run: `cargo bench -p ydb --bench metrics_dynamic_cache`
 
@@ -34,14 +36,20 @@ use std::time::Duration;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use ydb::{Counter, Gauge, Histogram, MetricDescription, MetricLabel, MetricUnit, MetricsBackend};
 
-const METRIC_NAME: &str = "ydb_query_named_operations_total";
+const METRIC_NAME: &str = "ydb_grpc_requests_total";
 const DRIVER_NAME: &str = "bench";
-const OK_RESULT_INDEX: usize = 0;
+const ENDPOINT: &str = "bench:2135";
+const SERVICE: &str = "ydb.bench.v1.BenchService";
+const GRPC_CODE_OK_INDEX: u8 = 0;
 const UNIQUE_LABEL_COUNTS: [usize; 5] = [100, 200, 500, 750, 1000];
 
-fn unique_query_names(count: usize) -> Vec<String> {
+type CodeHandles = HashMap<u8, Arc<dyn Counter>>;
+type MethodHandles = HashMap<Arc<str>, CodeHandles>;
+type ServiceHandles = HashMap<Arc<str>, MethodHandles>;
+
+fn unique_rpc_paths(count: usize) -> Vec<(Arc<str>, Arc<str>)> {
     (0..count)
-        .map(|index| format!("query_{index:05}"))
+        .map(|index| (Arc::from(SERVICE), Arc::from(format!("Execute{index:05}"))))
         .collect()
 }
 
@@ -89,12 +97,12 @@ impl Histogram for NoopHandle {
 #[derive(Default)]
 struct BenchBackend {
     counters: RwLock<HashMap<BenchKey, Arc<AtomicU64>>>,
-    named_registrations: AtomicUsize,
+    request_registrations: AtomicUsize,
 }
 
 impl BenchBackend {
-    fn named_registrations(&self) -> usize {
-        self.named_registrations.load(Ordering::Relaxed)
+    fn request_registrations(&self) -> usize {
+        self.request_registrations.load(Ordering::Relaxed)
     }
 
     fn shared_counter(
@@ -124,7 +132,7 @@ impl MetricsBackend for BenchBackend {
         labels: &[MetricLabel],
     ) -> Arc<dyn Counter> {
         if description.name() == METRIC_NAME {
-            self.named_registrations.fetch_add(1, Ordering::Relaxed);
+            self.request_registrations.fetch_add(1, Ordering::Relaxed);
         }
         self.shared_counter(description, labels)
     }
@@ -146,33 +154,47 @@ impl MetricsBackend for BenchBackend {
     }
 }
 
-/// Labels for the outside-transaction named-query path.
-fn labels(query_name: &str) -> Vec<MetricLabel> {
+fn labels(service: &str, method: &str) -> Vec<MetricLabel> {
     vec![
         MetricLabel::new("driver_name", DRIVER_NAME),
-        MetricLabel::new("transaction_name", ""),
-        MetricLabel::new("query_name", query_name.to_string()),
-        MetricLabel::new("result", "ok"),
+        MetricLabel::new("endpoint", ENDPOINT),
+        MetricLabel::new("service", service.to_string()),
+        MetricLabel::new("method", method.to_string()),
+        MetricLabel::new("grpc_code", "ok"),
     ]
 }
 
-struct CachedNamedHandles {
-    operations: RwLock<HashMap<usize, Arc<dyn Counter>>>,
+fn cached_handles(
+    paths: &[(Arc<str>, Arc<str>)],
+    backend: &BenchBackend,
+    description: &MetricDescription,
+) -> RwLock<ServiceHandles> {
+    let mut handles = ServiceHandles::new();
+    for (service, method) in paths {
+        let counter = backend.register_counter(description, &labels(service, method));
+        handles
+            .entry(Arc::clone(service))
+            .or_default()
+            .entry(Arc::clone(method))
+            .or_default()
+            .insert(GRPC_CODE_OK_INDEX, counter);
+    }
+    RwLock::new(handles)
 }
 
 fn bench_counter_emission(c: &mut Criterion) {
-    let mut group = c.benchmark_group("counter_emission");
+    let mut group = c.benchmark_group("grpc_request_counter_emission");
     group
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(3))
         .sample_size(50);
 
     for &unique in &UNIQUE_LABEL_COUNTS {
-        let query_names = unique_query_names(unique);
+        let paths = unique_rpc_paths(unique);
         let description = MetricDescription::new(
             METRIC_NAME,
             MetricUnit::Count,
-            "Number of named query operations.",
+            "Number of gRPC requests by status.",
         );
         group.throughput(Throughput::Elements(unique as u64));
 
@@ -181,9 +203,9 @@ fn bench_counter_emission(c: &mut Criterion) {
             format!("register_per_emission/unique_labels={unique}"),
             |b| {
                 b.iter(|| {
-                    for query_name in &query_names {
+                    for (service, method) in &paths {
                         registering_backend
-                            .register_counter(&description, &labels(query_name))
+                            .register_counter(&description, &labels(service, method))
                             .increment(1);
                     }
                 })
@@ -191,35 +213,25 @@ fn bench_counter_emission(c: &mut Criterion) {
         );
 
         let cached_backend = BenchBackend::default();
-        let handles = RwLock::new(
-            query_names
-                .iter()
-                .map(|query_name| {
-                    let counter =
-                        cached_backend.register_counter(&description, &labels(query_name));
-                    let handles = CachedNamedHandles {
-                        operations: RwLock::new(HashMap::from([(OK_RESULT_INDEX, counter)])),
-                    };
-                    (query_name.as_str(), Arc::new(handles))
-                })
-                .collect::<HashMap<&str, Arc<CachedNamedHandles>>>(),
-        );
+        let handles = cached_handles(&paths, &cached_backend, &description);
         assert_eq!(
-            cached_backend.named_registrations(),
+            cached_backend.request_registrations(),
             unique,
             "cached access must register each series exactly once"
         );
 
         group.bench_function(format!("cached_handles/unique_labels={unique}"), |b| {
             b.iter(|| {
-                for query_name in &query_names {
-                    let named = {
-                        let cache = handles.read().unwrap();
-                        Arc::clone(&cache[query_name.as_str()])
-                    };
+                for (service, method) in &paths {
                     let counter = {
-                        let operations = named.operations.read().unwrap();
-                        Arc::clone(&operations[&OK_RESULT_INDEX])
+                        let cache = handles.read().unwrap();
+                        Arc::clone(
+                            cache
+                                .get(service.as_ref())
+                                .and_then(|methods| methods.get(method.as_ref()))
+                                .and_then(|codes| codes.get(&GRPC_CODE_OK_INDEX))
+                                .expect("pre-registered gRPC request handle"),
+                        )
                     };
                     counter.increment(1);
                 }

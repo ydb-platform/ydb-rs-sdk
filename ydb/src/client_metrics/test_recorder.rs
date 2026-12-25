@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::grpc_wrapper::metrics_interceptor::GrpcCode;
+
 use super::backend::{
     Counter, CounterHandle, Gauge, Histogram, HistogramHandle, MetricDescription, MetricLabel,
     MetricsBackend, noop_counter, noop_histogram,
@@ -169,15 +171,21 @@ impl crate::client_metrics::GrpcEndpointMetrics for TestGrpcEndpointMetrics {
             .grpc_connection_establish(&self.endpoint, ok, duration);
     }
 
-    fn grpc_request(&self, service: &str, method: &str, grpc_code: &str, duration: Duration) {
+    fn grpc_request(
+        &self,
+        service: &Arc<str>,
+        method: &Arc<str>,
+        grpc_code: GrpcCode,
+        duration: Duration,
+    ) {
         self.recorder
             .grpc_request(&self.endpoint, service, method, grpc_code, duration);
     }
 
     fn grpc_stream_message(
         &self,
-        service: &str,
-        method: &str,
+        service: &Arc<str>,
+        method: &Arc<str>,
         direction: crate::client_metrics::StreamDirection,
     ) {
         self.recorder
@@ -390,18 +398,18 @@ impl TestRecorder {
     fn grpc_request(
         &self,
         endpoint: &Arc<str>,
-        service: &str,
-        method: &str,
-        grpc_code: &str,
+        service: &Arc<str>,
+        method: &Arc<str>,
+        grpc_code: GrpcCode,
         duration: Duration,
     ) {
         self.increment_counter_key(
             "ydb_grpc_requests_total",
             &[
                 ("endpoint", endpoint.as_ref()),
-                ("service", service),
-                ("method", method),
-                ("grpc_code", grpc_code),
+                ("service", service.as_ref()),
+                ("method", method.as_ref()),
+                ("grpc_code", grpc_code.as_label()),
             ],
             1,
         );
@@ -409,15 +417,18 @@ impl TestRecorder {
             "ydb_grpc_request_duration_seconds",
             &[
                 ("endpoint", endpoint.as_ref()),
-                ("service", service),
-                ("method", method),
+                ("service", service.as_ref()),
+                ("method", method.as_ref()),
             ],
             duration.as_secs_f64(),
         );
-        if grpc_code != "ok" {
+        if grpc_code != GrpcCode::Ok {
             self.increment_counter_key(
                 "ydb_grpc_errors_total",
-                &[("endpoint", endpoint.as_ref()), ("grpc_code", grpc_code)],
+                &[
+                    ("endpoint", endpoint.as_ref()),
+                    ("grpc_code", grpc_code.as_label()),
+                ],
                 1,
             );
         }
@@ -426,16 +437,16 @@ impl TestRecorder {
     fn grpc_stream_message(
         &self,
         endpoint: &Arc<str>,
-        service: &str,
-        method: &str,
+        service: &Arc<str>,
+        method: &Arc<str>,
         direction: crate::client_metrics::StreamDirection,
     ) {
         self.increment_counter_key(
             "ydb_grpc_stream_messages_total",
             &[
                 ("endpoint", endpoint.as_ref()),
-                ("service", service),
-                ("method", method),
+                ("service", service.as_ref()),
+                ("method", method.as_ref()),
                 ("direction", direction.as_label()),
             ],
             1,
