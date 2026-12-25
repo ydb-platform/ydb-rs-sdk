@@ -6,7 +6,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Instant;
 
 use super::dynamic;
 
@@ -14,6 +16,93 @@ use super::dynamic;
 const INVALID_QUERY_NAME: &str = "__invalid__";
 /// Maximum valid name length and the logging truncation threshold, in bytes.
 const MAX_QUERY_NAME_BYTES: usize = 64;
+const WARN_INTERVAL_MS: u64 = 1_000;
+const NEVER_WARNED: u64 = u64::MAX;
+
+static WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+static QUERY_NAME_WARN_LIMITER: WarnLimiter = WarnLimiter::new();
+static TRANSACTION_NAME_WARN_LIMITER: WarnLimiter = WarnLimiter::new();
+
+#[derive(Clone, Copy)]
+enum MetricNameKind {
+    Query,
+    Transaction,
+}
+
+fn warn_limiter_for(kind: MetricNameKind) -> &'static WarnLimiter {
+    match kind {
+        MetricNameKind::Query => &QUERY_NAME_WARN_LIMITER,
+        MetricNameKind::Transaction => &TRANSACTION_NAME_WARN_LIMITER,
+    }
+}
+
+struct WarnLimiter {
+    last_warn_ms: AtomicU64,
+    suppressed: AtomicU64,
+    #[cfg(test)]
+    before_suppressed_cas: Option<fn(&WarnLimiter)>,
+}
+
+impl WarnLimiter {
+    const fn new() -> Self {
+        Self {
+            last_warn_ms: AtomicU64::new(NEVER_WARNED),
+            suppressed: AtomicU64::new(0),
+            #[cfg(test)]
+            before_suppressed_cas: None,
+        }
+    }
+
+    fn record_suppressed(&self) {
+        let mut value = self.suppressed.load(Ordering::Relaxed);
+        loop {
+            // Always CAS, including MAX -> MAX. If an emitter resets the counter
+            // after our load, the failed CAS retries and records the new event at 1.
+            #[cfg(test)]
+            if let Some(hook) = self.before_suppressed_cas {
+                hook(self);
+            }
+            match self.suppressed.compare_exchange_weak(
+                value,
+                value.saturating_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => value = actual,
+            }
+        }
+    }
+
+    fn should_warn(&self, now_ms: u64) -> Option<u64> {
+        // These atomics publish no other data. Relaxed ordering is sufficient for
+        // the CAS to select one emitter and for the counter's modification order.
+        let mut last_warn_ms = self.last_warn_ms.load(Ordering::Relaxed);
+        loop {
+            if last_warn_ms != NEVER_WARNED
+                && now_ms.saturating_sub(last_warn_ms) < WARN_INTERVAL_MS
+            {
+                // Keep the diagnostic count saturated instead of wrapping to zero.
+                self.record_suppressed();
+                return None;
+            }
+
+            match self.last_warn_ms.compare_exchange_weak(
+                last_warn_ms,
+                now_ms,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(self.suppressed.swap(0, Ordering::Relaxed)),
+                Err(actual) => last_warn_ms = actual,
+            }
+        }
+    }
+}
+
+fn warn_now_ms() -> u64 {
+    u64::try_from(WARN_EPOCH.elapsed().as_millis()).unwrap_or(NEVER_WARNED - 1)
+}
 
 /// Internal handle-cache capacity, not a limit on accepted query names.
 pub(crate) const DEFAULT_QUERY_NAME_CACHE_CAPACITY: usize = 1000;
@@ -108,27 +197,51 @@ impl<H> QueryNameCache<H> {
     }
 }
 
-/// Canonical borrowed label for `name`, warning when a malformed value is collapsed.
+/// Canonical borrowed label for `name`, with process-wide rate-limited warnings.
 pub(crate) fn canonical_query_name(name: &str) -> &str {
     if is_valid_query_name(name) {
         return name;
     }
-    tracing::warn!(
-        query_name = %query_name_for_log(name),
-        "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`"
-    );
+    canonical_query_name_at(name, warn_limiter_for(MetricNameKind::Query), warn_now_ms())
+}
+
+fn canonical_query_name_at<'a>(name: &'a str, limiter: &WarnLimiter, now_ms: u64) -> &'a str {
+    if is_valid_query_name(name) {
+        return name;
+    }
+    if let Some(suppressed) = limiter.should_warn(now_ms) {
+        tracing::warn!(
+            query_name = %query_name_for_log(name),
+            suppressed,
+            "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
+        );
+    }
     INVALID_QUERY_NAME
 }
 
-/// Canonical borrowed label for a transaction name, warning when malformed.
+/// Canonical borrowed label for a transaction name, with process-wide rate-limited warnings.
 pub(crate) fn canonical_transaction_name(name: &str) -> &str {
     if is_valid_query_name(name) {
         return name;
     }
-    tracing::warn!(
-        transaction_name = %query_name_for_log(name),
-        "invalid transaction name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`"
-    );
+    canonical_transaction_name_at(
+        name,
+        warn_limiter_for(MetricNameKind::Transaction),
+        warn_now_ms(),
+    )
+}
+
+fn canonical_transaction_name_at<'a>(name: &'a str, limiter: &WarnLimiter, now_ms: u64) -> &'a str {
+    if is_valid_query_name(name) {
+        return name;
+    }
+    if let Some(suppressed) = limiter.should_warn(now_ms) {
+        tracing::warn!(
+            transaction_name = %query_name_for_log(name),
+            suppressed,
+            "invalid transaction name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
+        );
+    }
     INVALID_QUERY_NAME
 }
 
@@ -156,14 +269,11 @@ fn is_valid_query_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client_metrics::DefaultMetricsRecorder;
     use crate::client_metrics::backend::NoopMetricsBackend;
-    use crate::client_metrics::{
-        DefaultMetricsRecorder, MetricsRecorder, QueryOperation, QueryTransactionResult,
-    };
     use std::fmt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
     use tracing::field::{Field, Visit};
     use tracing_subscriber::layer::{Context, Layer};
     use tracing_subscriber::prelude::*;
@@ -244,16 +354,40 @@ mod tests {
         );
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedWarning {
+        name_field: String,
+        name: String,
+        suppressed: Option<u64>,
+        message: String,
+    }
+
     #[derive(Clone, Default)]
-    struct WarningQueryNames(Arc<Mutex<Vec<String>>>);
+    struct WarningQueryNames(Arc<Mutex<Vec<RecordedWarning>>>);
 
     #[derive(Default)]
-    struct QueryNameVisitor(Option<String>);
+    struct QueryNameVisitor {
+        name_field: Option<String>,
+        name: Option<String>,
+        suppressed: Option<u64>,
+        message: Option<String>,
+    }
 
     impl Visit for QueryNameVisitor {
         fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            if matches!(field.name(), "query_name" | "transaction_name") {
-                self.0 = Some(format!("{value:?}"));
+            match field.name() {
+                "query_name" | "transaction_name" => {
+                    self.name_field = Some(field.name().to_owned());
+                    self.name = Some(format!("{value:?}"));
+                }
+                "message" => self.message = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "suppressed" {
+                self.suppressed = Some(value);
             }
         }
     }
@@ -268,13 +402,18 @@ mod tests {
             }
             let mut visitor = QueryNameVisitor::default();
             event.record(&mut visitor);
-            if let Some(query_name) = visitor.0 {
-                self.0.lock().unwrap().push(query_name);
+            if let (Some(name_field), Some(name)) = (visitor.name_field, visitor.name) {
+                self.0.lock().unwrap().push(RecordedWarning {
+                    name_field,
+                    name,
+                    suppressed: visitor.suppressed,
+                    message: visitor.message.unwrap_or_default(),
+                });
             }
         }
     }
 
-    fn warning_query_names(record: impl FnOnce()) -> Vec<String> {
+    fn warning_events(record: impl FnOnce()) -> Vec<RecordedWarning> {
         let query_names = WarningQueryNames::default();
         let subscriber = tracing_subscriber::registry().with(query_names.clone());
 
@@ -293,6 +432,13 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, record);
         query_names.0.lock().unwrap().clone()
+    }
+
+    fn warning_query_names(record: impl FnOnce()) -> Vec<String> {
+        warning_events(record)
+            .into_iter()
+            .map(|warning| warning.name)
+            .collect()
     }
 
     #[test]
@@ -325,58 +471,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_name_warns_on_every_recorder_call() {
-        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
-        let query_names = warning_query_names(|| {
-            recorder.query_named_operation(None, "Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation(None, "Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation(None, "Other-Bad-Name", true, Duration::from_millis(1));
-            recorder.query_named_operation(None, "Other-Bad-Name", true, Duration::from_millis(1));
-        });
-
-        assert_eq!(
-            query_names,
-            vec!["Bad-Name", "Bad-Name", "Other-Bad-Name", "Other-Bad-Name"],
-            "every malformed named-metric record must warn, including cache hits"
-        );
-    }
-
-    #[test]
-    fn invalid_transaction_name_warns_on_every_recorder_call() {
-        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
-        let transaction_names = warning_query_names(|| {
-            recorder.query_transaction(
-                Some("Bad-Transaction"),
-                QueryTransactionResult::Commit,
-                Duration::from_millis(1),
-            );
-            recorder.query_transaction(
-                Some("Bad-Transaction"),
-                QueryTransactionResult::Commit,
-                Duration::from_millis(1),
-            );
-            recorder.query_operation(
-                Some("Other-Bad-Transaction"),
-                QueryOperation::Exec,
-                true,
-                Duration::from_millis(1),
-            );
-        });
-
-        assert_eq!(
-            transaction_names,
-            vec![
-                "Bad-Transaction",
-                "Bad-Transaction",
-                "Other-Bad-Transaction"
-            ],
-            "every malformed transaction-metric record must warn, including cache hits"
-        );
-    }
-
-    #[test]
     fn invalid_name_warning_truncates_query_name_at_a_utf8_boundary() {
-        let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
+        let limiter = WarnLimiter::new();
         let name = format!("a{}", "é".repeat(100));
         assert_eq!(name.len(), 201);
         assert!(
@@ -385,7 +481,7 @@ mod tests {
         );
 
         let query_names = warning_query_names(|| {
-            recorder.query_named_operation(None, &name, true, Duration::from_millis(1));
+            canonical_query_name_at(&name, &limiter, 0);
         });
 
         assert_eq!(query_names, vec![format!("a{}…", "é".repeat(31))]);
@@ -403,6 +499,171 @@ mod tests {
         assert_eq!(
             query_name_for_log(&over_limit),
             Cow::<str>::Owned(format!("{}…", at_limit))
+        );
+    }
+
+    #[test]
+    fn warn_limiter_emits_first_warning_immediately() {
+        let limiter = WarnLimiter::new();
+
+        assert_eq!(limiter.should_warn(0), Some(0));
+    }
+
+    #[test]
+    fn warn_limiter_suppresses_within_window_and_reports_exact_count() {
+        let limiter = WarnLimiter::new();
+        assert_eq!(limiter.should_warn(0), Some(0));
+        assert_eq!(limiter.should_warn(1), None);
+        assert_eq!(limiter.should_warn(999), None);
+
+        assert_eq!(limiter.should_warn(1_000), Some(2));
+        assert_eq!(limiter.should_warn(1_000), None);
+        assert_eq!(limiter.should_warn(2_000), Some(1));
+    }
+
+    #[test]
+    fn warn_limiter_backward_clock_suppresses_without_underflow() {
+        let limiter = WarnLimiter::new();
+        assert_eq!(limiter.should_warn(1_000), Some(0));
+
+        assert_eq!(limiter.should_warn(999), None);
+        assert_eq!(limiter.should_warn(2_000), Some(1));
+    }
+
+    #[test]
+    fn invalid_query_name_warning_reports_suppressed_count() {
+        let limiter = WarnLimiter::new();
+        let warnings = warning_events(|| {
+            canonical_query_name_at("Bad-Name", &limiter, 0);
+            canonical_query_name_at("Other-Bad-Name", &limiter, 1);
+            canonical_query_name_at("Third-Bad-Name", &limiter, 999);
+            canonical_query_name_at("After-Window", &limiter, 1_000);
+        });
+
+        assert_eq!(warnings.len(), 2, "only the window boundaries must warn");
+        assert_eq!(warnings[0].name, "Bad-Name");
+        assert_eq!(warnings[0].suppressed, Some(0));
+        assert_eq!(warnings[1].name, "After-Window");
+        assert_eq!(warnings[1].suppressed, Some(2));
+        assert!(
+            warnings[1].message.contains("2 warning(s) suppressed"),
+            "the warning message must contain the exact suppressed count"
+        );
+    }
+
+    #[test]
+    fn production_warn_limiters_are_selected_by_metric_name_kind() {
+        let query_limiter = warn_limiter_for(MetricNameKind::Query);
+        let transaction_limiter = warn_limiter_for(MetricNameKind::Transaction);
+
+        assert!(std::ptr::eq(query_limiter, &QUERY_NAME_WARN_LIMITER));
+        assert!(std::ptr::eq(
+            transaction_limiter,
+            &TRANSACTION_NAME_WARN_LIMITER
+        ));
+        assert!(!std::ptr::eq(query_limiter, transaction_limiter));
+    }
+
+    #[test]
+    fn query_and_transaction_warning_events_have_independent_counts() {
+        let query_limiter = WarnLimiter::new();
+        let transaction_limiter = WarnLimiter::new();
+        let warnings = warning_events(|| {
+            canonical_query_name_at("Bad-Query", &query_limiter, 0);
+            canonical_transaction_name_at("Bad-Transaction", &transaction_limiter, 0);
+            canonical_query_name_at("Suppressed-Query", &query_limiter, 1);
+            canonical_transaction_name_at("Suppressed-Transaction-1", &transaction_limiter, 1);
+            canonical_transaction_name_at("Suppressed-Transaction-2", &transaction_limiter, 2);
+            canonical_query_name_at("Next-Query", &query_limiter, 1_000);
+            canonical_transaction_name_at("Next-Transaction", &transaction_limiter, 1_000);
+        });
+
+        let observed: Vec<_> = warnings
+            .iter()
+            .map(|warning| {
+                (
+                    warning.name_field.as_str(),
+                    warning.name.as_str(),
+                    warning.suppressed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            vec![
+                ("query_name", "Bad-Query", Some(0)),
+                ("transaction_name", "Bad-Transaction", Some(0)),
+                ("query_name", "Next-Query", Some(1)),
+                ("transaction_name", "Next-Transaction", Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn warn_limiter_suppressed_count_saturates_at_u64_max() {
+        let limiter = WarnLimiter::new();
+        assert_eq!(limiter.should_warn(0), Some(0));
+        limiter.suppressed.store(u64::MAX, Ordering::Relaxed);
+
+        assert_eq!(limiter.should_warn(1), None);
+        assert_eq!(limiter.should_warn(1_000), Some(u64::MAX));
+    }
+
+    #[test]
+    fn suppressed_increment_retries_when_reset_happens_before_cas() {
+        fn reset_suppressed(limiter: &WarnLimiter) {
+            limiter.suppressed.swap(0, Ordering::Relaxed);
+        }
+
+        let mut limiter = WarnLimiter::new();
+        limiter.before_suppressed_cas = Some(reset_suppressed);
+        limiter.suppressed.store(u64::MAX, Ordering::Relaxed);
+
+        limiter.record_suppressed();
+
+        assert_eq!(
+            limiter.suppressed.load(Ordering::Relaxed),
+            1,
+            "a reset between load and CAS must not lose the new suppression"
+        );
+    }
+
+    #[test]
+    fn concurrent_warn_limiter_selects_only_one_emitter_after_window() {
+        const THREADS: usize = 16;
+        let limiter = Arc::new(WarnLimiter::new());
+        assert_eq!(limiter.should_warn(0), Some(0));
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        let mut tasks = Vec::new();
+        for _ in 0..THREADS {
+            let limiter = Arc::clone(&limiter);
+            let barrier = Arc::clone(&barrier);
+            tasks.push(std::thread::spawn(move || {
+                barrier.wait();
+                limiter.should_warn(1_000)
+            }));
+        }
+
+        let decisions: Vec<_> = tasks
+            .into_iter()
+            .map(|task| task.join().expect("limiter thread must finish"))
+            .collect();
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|decision| decision.is_some())
+                .count(),
+            1,
+            "concurrent window expiry must select exactly one WARN emitter"
+        );
+        let emitted_with_first_group: u64 = decisions.into_iter().flatten().sum();
+        let emitted_after_group = limiter
+            .should_warn(2_000)
+            .expect("the next window must emit");
+        assert_eq!(
+            emitted_with_first_group + emitted_after_group,
+            (THREADS - 1) as u64,
+            "every non-emitting call must be counted exactly once"
         );
     }
 }

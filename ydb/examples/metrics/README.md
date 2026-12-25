@@ -220,9 +220,10 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   `Cow<'static, str>`. Never use query text, parameters, identifiers, or other
   unbounded runtime data. The default metrics adapter records malformed query names
   under `query_name="__invalid__"` and malformed transaction names under
-  `transaction_name="__invalid__"`, without interrupting execution. It logs one
-  warning for every metric record carrying a malformed name. All malformed names of
-  each kind share a single cache entry (`__invalid__`). Each client keeps at most
+  `transaction_name="__invalid__"`, without interrupting execution. Separate
+  process-wide limiters emit at most one warning per second for each kind; the
+  next warning includes the number suppressed. All malformed names of each kind
+  share a single cache entry (`__invalid__`). Each client keeps at most
   1000 query-name entries per named-query cache and 1000 transaction-name entries
   per transaction cache in internal FIFO caches. This is not a name limit or an
   overflow bucket: an evicted name is registered again with its original label, while

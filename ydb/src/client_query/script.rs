@@ -51,7 +51,9 @@ macro_rules! with_name_for_script_builder {
         /// Give the operation an application-chosen name for the named query
         /// metric rows (`ydb_query_named_*`); see
         /// [`crate::client_query::builders::CallBuilder::with_name`] for the
-        /// naming and validation rules.
+        /// naming and validation rules. Malformed-name warnings are rate limited
+        /// process-wide to one per second; the next warning includes the number
+        /// suppressed.
         pub fn with_name(mut self, query_name: impl Into<Cow<'static, str>>) -> Self {
             self.opts.query_name = Some(query_name.into());
             self

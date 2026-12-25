@@ -179,11 +179,11 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
     /// text, parameters, identifiers, or other unbounded runtime data. Static
     /// strings are borrowed without allocation; owned `String` values are also
     /// supported. The default metrics adapter records malformed names under
-    /// `query_name="__invalid__"`, shares one bounded-cache entry for all of
-    /// them, and logs one warning for every named-metric record with a malformed
-    /// name (usually two or three per request). Validation never
-    /// interrupts the query. The name is also recorded as the `ydb.query.name` span
-    /// field, so traces correlate with the metric rows.
+    /// `query_name="__invalid__"` and shares one bounded-cache entry for all of
+    /// them. A process-wide limiter emits at most one warning per second for
+    /// malformed query names; the next warning includes the number suppressed.
+    /// Validation never interrupts the query. The name is also recorded as the
+    /// `ydb.query.name` span field, so traces correlate with the metric rows.
     /// Calls without a name write only the common series.
     pub fn with_name(mut self, query_name: impl Into<Cow<'static, str>>) -> Self {
         self.opts.query_name = Some(query_name.into());
