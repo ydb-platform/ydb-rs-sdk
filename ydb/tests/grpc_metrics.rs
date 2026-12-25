@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ydb::{
-    AccessTokenCredentials, ClientBuilder, QueryExecutor, TopicReaderOptions, Transaction,
-    YdbError, YdbResult, closure,
+    AccessTokenCredentials, ClientBuilder, Credentials, QueryExecutor, TokenInfo,
+    TopicReaderOptions, Transaction, YdbError, YdbResult, closure,
 };
 use ydb_grpc::ydb_proto::topic::stream_read_message::from_client::ClientMessage as ReadFromClient;
 
@@ -25,6 +25,14 @@ use crate::mock_server::topic::{TopicIncoming, builders};
 
 const CONSUMER: &str = "consumer";
 const TOPIC_PATH: &str = "/local/topic";
+
+struct FailingCredentials;
+
+impl Credentials for FailingCredentials {
+    fn create_token(&self) -> YdbResult<TokenInfo> {
+        Err(YdbError::Custom("token acquisition failed".to_string()))
+    }
+}
 
 #[tokio::test]
 #[tracing_test::traced_test]
@@ -211,6 +219,45 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
         histogram_sample_count(&registry, "ydb_grpc_connection_establish_seconds"),
         1,
         "channel initialization must remain separate from the rejected RPC"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn credentials_provider_failure_during_build_does_not_record_transport_requests()
+-> YdbResult<()> {
+    let (registry, recorder) = test_recorder();
+    let handler = QueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
+    let (server, _reply_tx) = MockServer::start(handler).await;
+
+    // Client initialization waits for the first token, so a provider failure is
+    // a build-time error here, not a query-time Auth interceptor failure.
+    let result = ClientBuilder::new_from_connection_string(format!(
+        "{}{DATABASE}?use_discovery=false",
+        server.endpoint()
+    ))?
+    .with_credentials(FailingCredentials)
+    .with_metrics_recorder(backend(recorder))
+    .build()
+    .await;
+    assert!(
+        result.is_err(),
+        "client build must fail when the credentials provider cannot create the initial token"
+    );
+
+    for name in ["ydb_grpc_requests_total", "ydb_grpc_errors_total"] {
+        assert_eq!(
+            counter_value(&registry, name),
+            0,
+            "build-time credentials provider failure must not change {name}"
+        );
+    }
+    assert_eq!(
+        histogram_sample_count(&registry, "ydb_grpc_request_duration_seconds"),
+        0,
+        "build-time credentials provider failure must not record RPC duration"
     );
 
     Ok(())
