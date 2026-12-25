@@ -42,6 +42,18 @@ async fn wait_for_pending(recorder: &TestRecorder) {
     .expect("waiter must become pending before the shared deadline");
 }
 
+fn assert_pending_refresh_is_idempotent(recorder: &TestRecorder) {
+    let observations = recorder.gauge_observations("ydb_session_pool_pending_requests");
+    let tail = observations
+        .get(observations.len().saturating_sub(3)..)
+        .expect("pending wait and two final refreshes must be recorded");
+    assert_eq!(
+        tail,
+        &[1.0, 0.0, 0.0],
+        "the pending guard must clear the gauge and the permit guard must repeat a zero delta"
+    );
+}
+
 /// Expected metric state computed from the test's own operations, independent of
 /// the pool's internal counters.
 #[derive(Default)]
@@ -282,6 +294,8 @@ async fn acquire_timeout_counts_timeout_and_clears_pending() {
         0.0,
         "pending gauge must return to zero after the timeout"
     );
+    assert_pending_refresh_is_idempotent(&recorder);
+    assert_gauges_match_stats(&pool, &recorder);
 
     let _ = lease;
 }
@@ -360,6 +374,46 @@ async fn cancelled_acquire_records_cancelled_and_clears_pending() {
         2,
         "successful and cancelled acquires must each be recorded exactly once"
     );
+    assert_pending_refresh_is_idempotent(&recorder);
+    assert_gauges_match_stats(&pool, &recorder);
+}
+
+#[tokio::test]
+async fn closed_acquire_records_error_and_clears_pending() {
+    let (pool, recorder) = bench_pool(
+        SessionPoolSettings::new()
+            .with_limit(1)
+            .with_acquire_timeout(Duration::from_secs(10)),
+    );
+    let lease = pool.acquire_explicit().await.expect("first acquire");
+    let waiter = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.acquire_explicit().await }
+    });
+
+    wait_for_pending(&recorder).await;
+    pool.close_acquires_for_metrics_tests();
+    let error = waiter
+        .await
+        .expect("waiter task must not panic")
+        .err()
+        .expect("closing the semaphore must fail the waiting acquire");
+    assert!(error.to_string().contains("session pool closed"));
+
+    assert_eq!(
+        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "error"),
+        1,
+        "a closed acquire must be recorded once as an error"
+    );
+    assert_eq!(
+        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        0.0
+    );
+    assert_pending_refresh_is_idempotent(&recorder);
+    assert_gauges_match_stats(&pool, &recorder);
+
+    lease.return_to_pool();
+    assert_gauges_match_stats(&pool, &recorder);
 }
 
 #[tokio::test]
@@ -382,6 +436,11 @@ async fn create_failure_releases_permit_before_gauge_update() {
         recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "error"),
         1
     );
+    assert_eq!(
+        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        0.0
+    );
+    assert_gauges_match_stats(&pool, &recorder);
 }
 
 #[tokio::test]

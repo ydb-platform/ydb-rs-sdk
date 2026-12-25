@@ -50,17 +50,16 @@ impl Drop for CreateInProgressGuard<'_> {
 }
 
 /// Declared before the permit so its drop runs after the permit is released or moved into a lease.
-/// This final refresh prevents a cancelled session creation from leaving a stale active gauge.
+/// The final refresh prevents a cancelled session creation from leaving a stale active gauge.
+/// It is intentionally unconditional: after `PendingAcquireGuard` has published an early error or
+/// cancellation, this refresh emits a zero delta and leaves the backend values unchanged.
 struct SessionPermitGaugeGuard<'a> {
     inner: &'a SessionPoolInner,
-    armed: bool,
 }
 
 impl Drop for SessionPermitGaugeGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.inner.update_session_pool_gauges();
-        }
+        self.inner.update_session_pool_gauges();
     }
 }
 
@@ -504,16 +503,14 @@ impl SessionPool {
     }
 
     async fn acquire_explicit_inner(&self) -> Result<SessionPoolLease, AcquireSessionError> {
-        let mut permit_gauge = SessionPermitGaugeGuard {
+        let _permit_gauge = SessionPermitGaugeGuard {
             inner: self.inner.as_ref(),
-            armed: false,
         };
         let permit = self
             .inner
             .acquire_permit()
             .await
             .map_err(AcquireSessionError::from)?;
-        permit_gauge.armed = true;
 
         while let Some(item) = self.inner.pop_explicit_idle() {
             if let Some(reason) = self.inner.session_close_reason(&item.record) {
@@ -1076,6 +1073,10 @@ impl SessionPool {
 
     pub(crate) async fn warm_up_for_tests(&self, count: usize) -> YdbResult<()> {
         SessionPoolInner::warm_up_parallel(self.inner.clone(), count).await
+    }
+
+    pub(super) fn close_acquires_for_metrics_tests(&self) {
+        self.inner.semaphore.close();
     }
 
     /// Observer access for metrics tests driving node shutdown drain.
