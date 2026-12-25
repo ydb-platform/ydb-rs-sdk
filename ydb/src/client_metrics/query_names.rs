@@ -5,8 +5,8 @@
 //! handles: a later operation registers the name again with its original label.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
@@ -104,96 +104,272 @@ fn warn_now_ms() -> u64 {
     u64::try_from(WARN_EPOCH.elapsed().as_millis()).unwrap_or(NEVER_WARNED - 1)
 }
 
-/// Internal handle-cache capacity, not a limit on accepted query names.
-pub(crate) const DEFAULT_QUERY_NAME_CACHE_CAPACITY: usize = 1000;
+/// Internal per-client capacity for logical transaction/query-name pairs, not
+/// a limit on accepted names.
+pub(crate) const DEFAULT_QUERY_HANDLE_CACHE_CAPACITY: usize = 1000;
+const TRANSACTION_HANDLES_QUERY_NAME: &str = "";
 
-struct QueryNameCacheEntry<H> {
-    sequence: usize,
-    handles: Arc<H>,
+#[derive(Default)]
+struct QueryHandleCacheEntry {
+    transaction: Option<Arc<dynamic::QueryTransactionHandles>>,
+    named: Option<Arc<dynamic::QueryNamedHandles>>,
+    referenced: AtomicBool,
 }
 
-struct QueryNameCacheInner<H> {
-    entries: HashMap<Arc<str>, QueryNameCacheEntry<H>>,
-    next_sequence: usize,
+#[derive(Default)]
+struct QueryHandleCacheInner {
+    entries: HashMap<Arc<str>, HashMap<Arc<str>, QueryHandleCacheEntry>>,
+    order: VecDeque<(Arc<str>, Arc<str>)>,
 }
 
-/// Bounded per-recorder cache keyed by the canonical query name.
+/// Bounded per-client cache for all transaction/query-name combinations.
 ///
-/// Read hits need only a read lock and do not refresh FIFO order. At capacity,
-/// insertion evicts the oldest entry with an O(capacity) scan. A later operation
+/// Transaction terminal and common-operation handles share the `(name, "")`
+/// entry. Named queries use their canonical pair, with an empty transaction name
+/// outside named transactions. Eviction removes named children before their
+/// transaction root, so a cached child never outlives that root. A later operation
 /// builds an evicted valid name again with its original label value; no name is
 /// remapped to an overflow bucket.
-pub(crate) struct QueryNameCache<H> {
-    inner: RwLock<QueryNameCacheInner<H>>,
+pub(crate) struct QueryHandleCache {
+    inner: RwLock<QueryHandleCacheInner>,
     capacity: usize,
 }
 
-impl<H> Default for QueryNameCache<H> {
+impl Default for QueryHandleCache {
     fn default() -> Self {
-        Self::with_capacity(DEFAULT_QUERY_NAME_CACHE_CAPACITY)
+        Self::with_capacity(DEFAULT_QUERY_HANDLE_CACHE_CAPACITY)
     }
 }
 
-impl<H> QueryNameCache<H> {
+impl QueryHandleCache {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            inner: RwLock::new(QueryNameCacheInner {
-                entries: HashMap::new(),
-                next_sequence: 0,
-            }),
+            inner: RwLock::new(QueryHandleCacheInner::default()),
             capacity: capacity.max(1),
         }
     }
 
-    pub(crate) fn get_or_insert(&self, name: &str, build: impl FnOnce() -> Arc<H>) -> Arc<H> {
-        dynamic::cached_in(
-            &self.inner,
-            name,
-            |cache, name| {
-                cache
-                    .entries
-                    .get(*name)
-                    .map(|entry| Arc::clone(&entry.handles))
-            },
-            |cache, name, handles| {
-                if cache.entries.len() >= self.capacity {
-                    // `capacity.max(1)` guarantees a non-empty map at capacity,
-                    // so this fold needs no defensive fallback branch.
-                    let oldest_sequence = cache
-                        .entries
-                        .values()
-                        .fold(usize::MAX, |oldest, entry| oldest.min(entry.sequence));
-                    cache
-                        .entries
-                        .retain(|_, entry| entry.sequence != oldest_sequence);
-                }
-
-                let sequence = cache.next_sequence;
-                cache.next_sequence = cache.next_sequence.wrapping_add(1);
-                cache
-                    .entries
-                    .insert(Arc::from(name), QueryNameCacheEntry { sequence, handles });
-            },
+    pub(crate) fn transaction(
+        &self,
+        transaction_name: &str,
+        build: impl FnOnce() -> Arc<dynamic::QueryTransactionHandles>,
+    ) -> Arc<dynamic::QueryTransactionHandles> {
+        self.get_or_insert(
+            transaction_name,
+            TRANSACTION_HANDLES_QUERY_NAME,
+            |entry| entry.transaction.as_ref().map(Arc::clone),
+            |entry, handles| entry.transaction = Some(handles),
             build,
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.inner
+    pub(crate) fn named(
+        &self,
+        transaction_name: &str,
+        query_name: &str,
+        build: impl FnOnce() -> Arc<dynamic::QueryNamedHandles>,
+    ) -> Arc<dynamic::QueryNamedHandles> {
+        self.get_or_insert(
+            transaction_name,
+            query_name,
+            |entry| entry.named.as_ref().map(Arc::clone),
+            |entry, handles| entry.named = Some(handles),
+            build,
+        )
+    }
+
+    fn get_or_insert<H>(
+        &self,
+        transaction_name: &str,
+        query_name: &str,
+        get: impl Fn(&QueryHandleCacheEntry) -> Option<Arc<H>>,
+        set: impl FnOnce(&mut QueryHandleCacheEntry, Arc<H>),
+        build: impl FnOnce() -> Arc<H>,
+    ) -> Arc<H> {
+        if let Some(entry) = self
+            .inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
-            .len()
+            .get(transaction_name)
+            .and_then(|queries| queries.get(query_name))
+            && let Some(handles) = get(entry)
+        {
+            if !entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(true, Ordering::Relaxed);
+            }
+            return handles;
+        }
+
+        let mut cache = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache
+            .entries
+            .get(transaction_name)
+            .and_then(|queries| queries.get(query_name))
+            && let Some(handles) = get(entry)
+        {
+            if !entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(true, Ordering::Relaxed);
+            }
+            return handles;
+        }
+
+        let new_pair = cache
+            .entries
+            .get(transaction_name)
+            .and_then(|queries| queries.get(query_name))
+            .is_none();
+        if new_pair
+            && cache.order.len() >= self.capacity
+            && !cache.evict_one(
+                (query_name != TRANSACTION_HANDLES_QUERY_NAME).then_some(transaction_name),
+            )
+        {
+            // A capacity-one cache can contain only the root needed by this named
+            // query. Return an uncached child rather than evicting its root or
+            // exceeding the pair budget.
+            return build();
+        }
+
+        let transaction_key = Arc::<str>::from(transaction_name);
+        let query_key = Arc::<str>::from(query_name);
+        let handles = build();
+        set(
+            cache
+                .entries
+                .entry(Arc::clone(&transaction_key))
+                .or_default()
+                .entry(Arc::clone(&query_key))
+                .or_default(),
+            Arc::clone(&handles),
+        );
+        if new_pair {
+            cache.order.push_back((transaction_key, query_key));
+        }
+        handles
     }
 
     #[cfg(test)]
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn len(&self) -> usize {
+        self.assert_invariants()
+    }
+
+    #[cfg(test)]
+    fn assert_invariants(&self) -> usize {
+        let cache = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ordered_pairs = std::collections::HashSet::with_capacity(cache.order.len());
+        for (transaction_name, query_name) in &cache.order {
+            let pair = (transaction_name.as_ref(), query_name.as_ref());
+            assert!(
+                ordered_pairs.insert(pair),
+                "CLOCK order contains duplicate pair {pair:?}"
+            );
+            assert!(
+                cache
+                    .entries
+                    .get(transaction_name.as_ref())
+                    .is_some_and(|queries| queries.contains_key(query_name.as_ref())),
+                "CLOCK order contains dangling pair {pair:?}"
+            );
+        }
+
+        let mut entries_len = 0;
+        for (transaction_name, queries) in &cache.entries {
+            assert!(
+                !queries.is_empty(),
+                "cache contains empty transaction entry {transaction_name:?}"
+            );
+            for query_name in queries.keys() {
+                entries_len += 1;
+                let pair = (transaction_name.as_ref(), query_name.as_ref());
+                assert!(
+                    ordered_pairs.contains(&pair),
+                    "cache map pair {pair:?} is missing from CLOCK order"
+                );
+            }
+        }
+        assert_eq!(
+            entries_len,
+            cache.order.len(),
+            "cache map and CLOCK order must contain the same key pairs"
+        );
+        entries_len
+    }
+
+    #[cfg(test)]
+    fn contains(&self, transaction_name: &str, query_name: &str) -> bool {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
-            .contains_key(name)
+            .get(transaction_name)
+            .is_some_and(|queries| queries.contains_key(query_name))
+    }
+
+    #[cfg(test)]
+    fn contains_transaction(&self, transaction_name: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .contains_key(transaction_name)
+    }
+}
+
+impl QueryHandleCacheInner {
+    fn evict_one(&mut self, protected_transaction: Option<&str>) -> bool {
+        // CLOCK instead of LRU keeps hits under a read lock: they only set an
+        // atomic flag and never reorder the queue. One eviction grants at most
+        // one full round of second chances, then removes the next unreferenced pair.
+        // A root with named children is protected, as is the root of a named pair
+        // being inserted. Protected roots rotate without losing their reference bit.
+        let candidates = self.order.len();
+        for _ in 0..=candidates.saturating_mul(2) {
+            let Some((transaction_name, query_name)) = self.order.pop_front() else {
+                return false;
+            };
+            let is_protected_root = query_name.as_ref() == TRANSACTION_HANDLES_QUERY_NAME
+                && (protected_transaction == Some(transaction_name.as_ref())
+                    || self
+                        .entries
+                        .get(transaction_name.as_ref())
+                        .is_some_and(|queries| queries.len() > 1));
+            if is_protected_root {
+                self.order.push_back((transaction_name, query_name));
+                continue;
+            }
+            let Some(entry) = self
+                .entries
+                .get_mut(transaction_name.as_ref())
+                .and_then(|queries| queries.get_mut(query_name.as_ref()))
+            else {
+                continue;
+            };
+            if entry.referenced.load(Ordering::Relaxed) {
+                entry.referenced.store(false, Ordering::Relaxed);
+                self.order.push_back((transaction_name, query_name));
+                continue;
+            }
+
+            let remove_transaction =
+                if let Some(queries) = self.entries.get_mut(transaction_name.as_ref()) {
+                    queries.remove(query_name.as_ref());
+                    queries.is_empty()
+                } else {
+                    false
+                };
+            if remove_transaction {
+                self.entries.remove(transaction_name.as_ref());
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -278,33 +454,134 @@ mod tests {
     use tracing_subscriber::layer::{Context, Layer};
     use tracing_subscriber::prelude::*;
 
-    #[test]
-    fn query_name_cache_evicts_oldest_inserted_entry() {
-        let cache = QueryNameCache::<usize>::with_capacity(2);
-        let builds = AtomicUsize::new(0);
-        let get = |name| {
-            cache.get_or_insert(name, || Arc::new(builds.fetch_add(1, Ordering::SeqCst) + 1))
-        };
+    fn transaction_handles(name: &str) -> Arc<dynamic::QueryTransactionHandles> {
+        Arc::new(dynamic::QueryTransactionHandles {
+            transaction_name: Arc::from(name),
+            terminal: Default::default(),
+            before_terminal_registration: None,
+            operations: Default::default(),
+            errors: Default::default(),
+        })
+    }
 
-        assert_eq!(*get("first"), 1);
-        assert_eq!(*get("second"), 2);
-        assert_eq!(*get("first"), 1, "read hit must reuse the entry");
-        assert_eq!(*get("third"), 3, "first must be evicted despite the hit");
-        assert!(!cache.contains("first"));
-        assert!(cache.contains("second"));
-        assert_eq!(*get("first"), 4, "evicted name must be built again");
-        assert!(
-            !cache.contains("second"),
-            "read hits must not refresh FIFO order"
-        );
-        assert_eq!(cache.len(), 2);
-        assert_eq!(builds.load(Ordering::SeqCst), 4);
+    fn named_handles(transaction_name: &str, query_name: &str) -> Arc<dynamic::QueryNamedHandles> {
+        Arc::new(dynamic::QueryNamedHandles {
+            transaction_name: Arc::from(transaction_name),
+            query_name: Arc::from(query_name),
+            operations: Default::default(),
+            duration: crate::client_metrics::backend::noop_histogram(),
+            errors: Default::default(),
+            result_rows: crate::client_metrics::backend::noop_histogram(),
+            result_bytes: crate::client_metrics::backend::noop_histogram(),
+        })
     }
 
     #[test]
-    fn query_name_cache_concurrent_miss_builds_once() {
+    fn query_handle_cache_gives_referenced_entry_a_second_chance() {
+        let cache = QueryHandleCache::with_capacity(2);
+        let first = cache.transaction("first", || transaction_handles("first"));
+        cache.transaction("second", || transaction_handles("second"));
+
+        assert!(Arc::ptr_eq(
+            &first,
+            &cache.transaction("first", || transaction_handles("first"))
+        ));
+        cache.transaction("third", || transaction_handles("third"));
+
+        assert!(cache.contains("first", ""));
+        assert!(!cache.contains("second", ""));
+        assert!(cache.contains("third", ""));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn query_handle_cache_evicts_after_one_full_second_chance_round() {
+        let cache = QueryHandleCache::with_capacity(2);
+        cache.transaction("first", || transaction_handles("first"));
+        cache.transaction("second", || transaction_handles("second"));
+        cache.transaction("first", || transaction_handles("first"));
+        cache.transaction("second", || transaction_handles("second"));
+
+        cache.transaction("third", || transaction_handles("third"));
+
+        assert!(!cache.contains("first", ""));
+        assert!(cache.contains("second", ""));
+        assert!(cache.contains("third", ""));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn query_handle_cache_evicts_named_child_before_transaction_root() {
+        let cache = QueryHandleCache::with_capacity(2);
+        let root = cache.transaction("transfer", || transaction_handles("transfer"));
+        cache.named("transfer", "query", || named_handles("transfer", "query"));
+
+        cache.transaction("other", || transaction_handles("other"));
+
+        assert!(cache.contains("transfer", ""));
+        assert!(!cache.contains("transfer", "query"));
+        assert!(cache.contains("other", ""));
+        assert!(Arc::ptr_eq(
+            &root,
+            &cache.transaction("transfer", || transaction_handles("transfer"))
+        ));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn query_handle_cache_capacity_one_returns_uncached_named_child() {
+        let cache = QueryHandleCache::with_capacity(1);
+        let root = cache.transaction("transfer", || transaction_handles("transfer"));
+        cache.transaction("transfer", || transaction_handles("transfer"));
+
+        let first = cache.named("transfer", "query", || named_handles("transfer", "query"));
+        let second = cache.named("transfer", "query", || named_handles("transfer", "query"));
+
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!cache.contains("transfer", "query"));
+        assert!(Arc::ptr_eq(
+            &root,
+            &cache.transaction("transfer", || transaction_handles("transfer"))
+        ));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn query_handle_cache_fully_referenced_ring_evicts_only_named_leaf() {
+        let cache = QueryHandleCache::with_capacity(2);
+        let root = cache.transaction("transfer", || transaction_handles("transfer"));
+        cache.named("transfer", "query", || named_handles("transfer", "query"));
+        cache.transaction("transfer", || transaction_handles("transfer"));
+        cache.named("transfer", "query", || named_handles("transfer", "query"));
+
+        cache.transaction("other", || transaction_handles("other"));
+
+        assert!(Arc::ptr_eq(
+            &root,
+            &cache.transaction("transfer", || transaction_handles("transfer"))
+        ));
+        assert!(!cache.contains("transfer", "query"));
+        assert!(cache.contains("other", ""));
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn query_handle_cache_removes_empty_transaction_entries() {
+        let cache = QueryHandleCache::with_capacity(1);
+        cache.named("first", "query", || named_handles("first", "query"));
+        assert!(cache.contains_transaction("first"));
+
+        cache.named("second", "query", || named_handles("second", "query"));
+
+        assert!(!cache.contains_transaction("first"));
+        assert!(cache.contains_transaction("second"));
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn query_handle_cache_concurrent_miss_builds_once() {
         const THREADS: usize = 8;
-        let cache = Arc::new(QueryNameCache::<usize>::default());
+        let cache = Arc::new(QueryHandleCache::default());
         let barrier = Arc::new(std::sync::Barrier::new(THREADS));
         let builds = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
@@ -314,9 +591,9 @@ mod tests {
             let builds = Arc::clone(&builds);
             tasks.push(std::thread::spawn(move || {
                 barrier.wait();
-                cache.get_or_insert("shared", || {
+                cache.transaction("shared", || {
                     builds.fetch_add(1, Ordering::SeqCst);
-                    Arc::new(42)
+                    transaction_handles("shared")
                 })
             }));
         }
@@ -330,6 +607,7 @@ mod tests {
                 .iter()
                 .all(|handle| Arc::ptr_eq(handle, &handles[0]))
         );
+        assert_eq!(cache.len(), 1);
     }
 
     #[test]
@@ -444,13 +722,13 @@ mod tests {
     #[test]
     fn invalid_names_share_one_canonical_cache_entry() {
         let recorder = DefaultMetricsRecorder::with_backend(NoopMetricsBackend);
-        for index in 0..DEFAULT_QUERY_NAME_CACHE_CAPACITY {
+        for index in 0..DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
             recorder.query_named_handles(None, &format!("query_{index}"));
         }
         let survivor = recorder.query_named_handles(None, "query_1");
         assert_eq!(
-            recorder.names.dynamic.query_named.len(),
-            DEFAULT_QUERY_NAME_CACHE_CAPACITY
+            recorder.names.dynamic.query_handles.len(),
+            DEFAULT_QUERY_HANDLE_CACHE_CAPACITY
         );
 
         let first_invalid = recorder.query_named_handles(None, "Bad-Name");
@@ -460,8 +738,8 @@ mod tests {
             "all malformed names must share the canonical invalid entry"
         );
         assert_eq!(
-            recorder.names.dynamic.query_named.len(),
-            DEFAULT_QUERY_NAME_CACHE_CAPACITY,
+            recorder.names.dynamic.query_handles.len(),
+            DEFAULT_QUERY_HANDLE_CACHE_CAPACITY,
             "malformed names must not grow the cache beyond its capacity"
         );
         assert!(

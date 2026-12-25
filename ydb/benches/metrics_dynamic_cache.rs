@@ -14,7 +14,7 @@
 //!   then clones its result counter after a second read-locked lookup before the
 //!   atomic increment, matching `query_named_operation`. The backend sees exactly
 //!   one registration per unique label combination (asserted below before timing).
-//!   Working sets never exceed the SDK capacity of 1000 entries; FIFO eviction
+//!   Working sets never exceed the SDK capacity of 1000 entries; CLOCK eviction
 //!   and re-registration are covered by unit tests rather than this benchmark.
 //!
 //! The backend hands out atomic-backed counters behind a map lookup, modeling

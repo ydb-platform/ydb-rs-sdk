@@ -223,13 +223,17 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   `transaction_name="__invalid__"`, without interrupting execution. Separate
   process-wide limiters emit at most one warning per second for each kind; the
   next warning includes the number suppressed. All malformed names of each kind
-  share a single cache entry (`__invalid__`). Each client keeps at most
-  1000 query-name entries per named-query cache and 1000 transaction-name entries
-  per transaction cache in internal FIFO caches. This is not a name limit or an
-  overflow bucket: an evicted name is registered again with its original label, while
-  an external backend may retain all previously registered series. Each transaction
-  name adds four terminal series and five common-query series for each operation
-  when that operation is first recorded inside the transaction.
+  share a single cache entry (`__invalid__`). Each client keeps at most 1000 logical
+  `(transaction_name, query_name)` combinations in one internal CLOCK cache,
+  including transaction roots and named queries outside named transactions.
+  Terminal/retry and common-operation handles of one transaction share an entry;
+  a read hit marks it referenced without reordering. Eviction removes one entry,
+  selecting named children before their transaction root.
+  This is not a name limit or an overflow bucket: an evicted name is registered again
+  with its original label, while an external backend may retain all previously
+  registered series. Each transaction name adds four terminal series and five
+  common-query series for each operation when that operation is first recorded inside
+  the transaction.
 
 ## Known limitations
 

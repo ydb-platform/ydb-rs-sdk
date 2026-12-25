@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::grpc_wrapper::metrics_interceptor::GrpcCode;
 
@@ -83,19 +83,22 @@ pub(crate) struct QueryOperationSeries {
     pub(crate) result_bytes: HistogramHandle,
 }
 
-/// Common and named query handles inherited by every step of one named transaction.
-pub(crate) struct QueryOperationHandles {
+/// All handles for one canonical transaction name in the shared query cache.
+/// Terminal handles are lazy so common and named queries do not register
+/// transaction-outcome series before a transaction result is recorded.
+pub(crate) struct QueryTransactionHandles {
     pub(crate) transaction_name: Arc<str>,
+    pub(crate) terminal: OnceLock<QueryTerminalHandles>,
+    #[cfg(test)]
+    pub(crate) before_terminal_registration: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Keyed by `QueryOperation::index()`; an operation that never runs inside the
     /// transaction never registers its series.
     pub(crate) operations: RwLock<HashMap<QueryOperationKey, Arc<QueryOperationSeries>>>,
     pub(crate) errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
-    pub(crate) named: super::query_names::QueryNameCache<QueryNamedHandles>,
 }
 
 /// Terminal and retry handles for one canonical transaction name.
-pub(crate) struct QueryTransactionHandles {
-    pub(crate) transaction_name: Arc<str>,
+pub(crate) struct QueryTerminalHandles {
     pub(crate) transactions_total: [CounterHandle; super::QueryTransactionResult::LABEL_COUNT],
     pub(crate) duration: HistogramHandle,
     pub(crate) retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
@@ -169,12 +172,8 @@ pub(crate) struct DynamicCaches {
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
     /// `ydb_query_transaction_retries_total` keyed by interned status code.
     pub(crate) query_tx_retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
-    /// Named transaction handles keyed by canonical string with bounded FIFO eviction.
-    pub(crate) query_transactions: super::query_names::QueryNameCache<QueryTransactionHandles>,
-    /// Transaction-scoped common query handles with nested named-query caches.
-    pub(crate) query_operations: super::query_names::QueryNameCache<QueryOperationHandles>,
-    /// Named query handles outside transactions, keyed by canonical string.
-    pub(crate) query_named: super::query_names::QueryNameCache<QueryNamedHandles>,
+    /// One CLOCK cache and budget for all transaction/query-name combinations.
+    pub(crate) query_handles: super::query_names::QueryHandleCache,
 }
 
 /// Shared lock and double-check implementation for dynamic handle maps and caches.

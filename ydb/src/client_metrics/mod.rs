@@ -594,58 +594,64 @@ impl DefaultMetricsRecorder {
         transaction_name: &str,
     ) -> Arc<dynamic::QueryTransactionHandles> {
         let canonical = query_names::canonical_transaction_name(transaction_name);
-        self.names
-            .dynamic
-            .query_transactions
-            .get_or_insert(canonical, || {
-                let labels = |dynamic| self.transaction_name_labels(canonical, dynamic);
-                let transactions_total = std::array::from_fn(|index| {
-                    self.names.counter(
-                        "ydb_query_transactions_total",
-                        MetricUnit::Count,
-                        names::QUERY_TRANSACTIONS_TOTAL_DESCRIPTION,
-                        &labels(vec![MetricLabel::new(
-                            "result",
-                            QueryTransactionResult::LABELS[index],
-                        )]),
-                    )
-                });
-                let duration = self.names.histogram(
-                    "ydb_query_transaction_duration_seconds",
-                    MetricUnit::Seconds,
-                    names::QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
-                    &labels(Vec::new()),
-                );
-                Arc::new(dynamic::QueryTransactionHandles {
-                    transaction_name: Arc::from(canonical),
-                    transactions_total,
-                    duration,
-                    retries: Default::default(),
-                })
+        self.names.dynamic.query_handles.transaction(canonical, || {
+            Arc::new(dynamic::QueryTransactionHandles {
+                transaction_name: Arc::from(canonical),
+                terminal: Default::default(),
+                #[cfg(test)]
+                before_terminal_registration: None,
+                operations: Default::default(),
+                errors: Default::default(),
             })
+        })
+    }
+
+    fn query_terminal_handles<'a>(
+        &self,
+        handles: &'a dynamic::QueryTransactionHandles,
+    ) -> &'a dynamic::QueryTerminalHandles {
+        #[cfg(test)]
+        if let Some(hook) = &handles.before_terminal_registration {
+            hook();
+        }
+        handles.terminal.get_or_init(|| {
+            let canonical = handles.transaction_name.as_ref();
+            let labels = |dynamic| self.transaction_name_labels(canonical, dynamic);
+            let transactions_total = std::array::from_fn(|index| {
+                self.names.counter(
+                    "ydb_query_transactions_total",
+                    MetricUnit::Count,
+                    names::QUERY_TRANSACTIONS_TOTAL_DESCRIPTION,
+                    &labels(vec![MetricLabel::new(
+                        "result",
+                        QueryTransactionResult::LABELS[index],
+                    )]),
+                )
+            });
+            let duration = self.names.histogram(
+                "ydb_query_transaction_duration_seconds",
+                MetricUnit::Seconds,
+                names::QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
+                &labels(Vec::new()),
+            );
+            dynamic::QueryTerminalHandles {
+                transactions_total,
+                duration,
+                retries: Default::default(),
+            }
+        })
     }
 
     fn query_operation_handles(
         &self,
         transaction_name: &str,
-    ) -> Arc<dynamic::QueryOperationHandles> {
-        let canonical = query_names::canonical_transaction_name(transaction_name);
-        self.names
-            .dynamic
-            .query_operations
-            .get_or_insert(canonical, || {
-                Arc::new(dynamic::QueryOperationHandles {
-                    transaction_name: Arc::from(canonical),
-                    operations: Default::default(),
-                    errors: Default::default(),
-                    named: Default::default(),
-                })
-            })
+    ) -> Arc<dynamic::QueryTransactionHandles> {
+        self.query_transaction_handles(transaction_name)
     }
 
     fn query_operation_series(
         &self,
-        handles: &dynamic::QueryOperationHandles,
+        handles: &dynamic::QueryTransactionHandles,
         operation: QueryOperation,
     ) -> Arc<dynamic::QueryOperationSeries> {
         dynamic::cached(&handles.operations, operation.index(), || {
@@ -704,41 +710,43 @@ impl DefaultMetricsRecorder {
         query_name: &str,
     ) -> Arc<dynamic::QueryNamedHandles> {
         let operations = transaction_name.map(|name| self.query_operation_handles(name));
-        let (cache, transaction_name) = match &operations {
-            Some(handles) => (&handles.named, handles.transaction_name.as_ref()),
-            None => (&self.names.dynamic.query_named, ""),
-        };
+        let transaction_name = operations
+            .as_ref()
+            .map_or("", |handles| handles.transaction_name.as_ref());
         let canonical = query_names::canonical_query_name(query_name);
-        cache.get_or_insert(canonical, || {
-            let labels = || self.query_name_labels(transaction_name, canonical, Vec::new());
-            let duration = self.names.histogram(
-                "ydb_query_named_operation_duration_seconds",
-                MetricUnit::Seconds,
-                names::QUERY_NAMED_OPERATION_DURATION_SECONDS_DESCRIPTION,
-                &labels(),
-            );
-            let result_rows = self.names.histogram(
-                "ydb_query_named_result_rows",
-                MetricUnit::Count,
-                names::QUERY_NAMED_RESULT_ROWS_DESCRIPTION,
-                &labels(),
-            );
-            let result_bytes = self.names.histogram(
-                "ydb_query_named_result_bytes",
-                MetricUnit::Bytes,
-                names::QUERY_NAMED_RESULT_BYTES_DESCRIPTION,
-                &labels(),
-            );
-            Arc::new(dynamic::QueryNamedHandles {
-                transaction_name: Arc::from(transaction_name),
-                query_name: Arc::from(canonical),
-                operations: Default::default(),
-                duration,
-                errors: Default::default(),
-                result_rows,
-                result_bytes,
+        self.names
+            .dynamic
+            .query_handles
+            .named(transaction_name, canonical, || {
+                let labels = || self.query_name_labels(transaction_name, canonical, Vec::new());
+                let duration = self.names.histogram(
+                    "ydb_query_named_operation_duration_seconds",
+                    MetricUnit::Seconds,
+                    names::QUERY_NAMED_OPERATION_DURATION_SECONDS_DESCRIPTION,
+                    &labels(),
+                );
+                let result_rows = self.names.histogram(
+                    "ydb_query_named_result_rows",
+                    MetricUnit::Count,
+                    names::QUERY_NAMED_RESULT_ROWS_DESCRIPTION,
+                    &labels(),
+                );
+                let result_bytes = self.names.histogram(
+                    "ydb_query_named_result_bytes",
+                    MetricUnit::Bytes,
+                    names::QUERY_NAMED_RESULT_BYTES_DESCRIPTION,
+                    &labels(),
+                );
+                Arc::new(dynamic::QueryNamedHandles {
+                    transaction_name: Arc::from(transaction_name),
+                    query_name: Arc::from(canonical),
+                    operations: Default::default(),
+                    duration,
+                    errors: Default::default(),
+                    result_rows,
+                    result_bytes,
+                })
             })
-        })
     }
 
     fn query_name_labels(
@@ -992,8 +1000,9 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     ) {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_transaction_handles(transaction_name);
-            handles.transactions_total[result.index()].increment(1);
-            handles.duration.record(duration.as_secs_f64());
+            let terminal = self.query_terminal_handles(&handles);
+            terminal.transactions_total[result.index()].increment(1);
+            terminal.duration.record(duration.as_secs_f64());
             return;
         }
 
@@ -1007,7 +1016,8 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         let status_code = intern(status_code);
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_transaction_handles(transaction_name);
-            dynamic::cached(&handles.retries, status_code, || {
+            let terminal = self.query_terminal_handles(&handles);
+            dynamic::cached(&terminal.retries, status_code, || {
                 let Some(status_code_label) = resolve_metric_label(status_code, "status_code")
                 else {
                     return backend::noop_counter();
@@ -2502,12 +2512,165 @@ mod tests {
     }
 
     #[test]
+    fn transaction_and_named_queries_share_one_client_budget() {
+        let recorder = DefaultMetricsRecorder::with_backend(
+            crate::client_metrics::backend::NoopMetricsBackend,
+        );
+
+        for index in 0..query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
+            let transaction_name = format!("tx_{index}");
+            let query_name = format!("query_{index}");
+            recorder.query_named_operation(
+                Some(&transaction_name),
+                &query_name,
+                true,
+                Duration::from_millis(1),
+            );
+        }
+        recorder.query_named_operation(None, "outside", true, Duration::from_millis(1));
+
+        assert_eq!(
+            recorder.names.dynamic.query_handles.len(),
+            query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY,
+            "transaction roots, nested named queries, and unnamed-transaction queries must share one budget"
+        );
+    }
+
+    #[test]
+    fn transaction_terminal_and_common_handles_share_one_cache_entry() {
+        let recorder = DefaultMetricsRecorder::with_backend(
+            crate::client_metrics::backend::NoopMetricsBackend,
+        );
+        recorder.query_transaction(
+            Some("transfer"),
+            QueryTransactionResult::Commit,
+            Duration::from_millis(1),
+        );
+        recorder.query_operation(
+            Some("transfer"),
+            QueryOperation::Exec,
+            true,
+            Duration::from_millis(1),
+        );
+
+        let terminal_owner = recorder.query_transaction_handles("transfer");
+        let common_owner = recorder.query_operation_handles("transfer");
+        assert!(Arc::ptr_eq(&terminal_owner, &common_owner));
+        assert!(terminal_owner.terminal.get().is_some());
+        assert_eq!(recorder.names.dynamic.query_handles.len(), 1);
+    }
+
+    #[test]
+    fn terminal_registration_after_root_eviction_keeps_label_and_observation() {
+        let test = Arc::new(crate::client_metrics::test_recorder::TestRecorder::new());
+        let recorder = Arc::new(DefaultMetricsRecorder::with_backend(
+            Arc::clone(&test) as Arc<dyn MetricsBackend>
+        ));
+        let registration_started = Arc::new(std::sync::Barrier::new(2));
+        let resume_registration = Arc::new(std::sync::Barrier::new(2));
+        let root = recorder
+            .names
+            .dynamic
+            .query_handles
+            .transaction("transfer", || {
+                let registration_started = Arc::clone(&registration_started);
+                let resume_registration = Arc::clone(&resume_registration);
+                Arc::new(dynamic::QueryTransactionHandles {
+                    transaction_name: Arc::from("transfer"),
+                    terminal: Default::default(),
+                    before_terminal_registration: Some(Arc::new(move || {
+                        registration_started.wait();
+                        resume_registration.wait();
+                    })),
+                    operations: Default::default(),
+                    errors: Default::default(),
+                })
+            });
+
+        let thread_recorder = Arc::clone(&recorder);
+        let thread_root = Arc::clone(&root);
+        let task = std::thread::spawn(move || {
+            let terminal = thread_recorder.query_terminal_handles(&thread_root);
+            terminal.transactions_total[QueryTransactionResult::Commit.index()].increment(1);
+            terminal
+                .duration
+                .record(Duration::from_millis(1).as_secs_f64());
+        });
+
+        registration_started.wait();
+        for index in 0..query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
+            recorder.query_transaction_handles(&format!("tx_{index}"));
+        }
+        let replacement = recorder.query_transaction_handles("transfer");
+        let root_was_evicted = !Arc::ptr_eq(&root, &replacement);
+        let cache_len = recorder.names.dynamic.query_handles.len();
+        resume_registration.wait();
+        task.join()
+            .expect("terminal registration thread must finish");
+
+        assert!(root_was_evicted, "the original root must leave the cache");
+        assert_eq!(cache_len, query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY);
+        assert_eq!(
+            test.counter_value_with_label(
+                "ydb_query_transactions_total",
+                "transaction_name",
+                "transfer"
+            ),
+            1,
+            "the in-flight commit must be observed exactly once"
+        );
+        assert_eq!(
+            test.counter_value_with_label("ydb_query_transactions_total", "result", "commit"),
+            1
+        );
+        assert_eq!(
+            test.histogram_count("ydb_query_transaction_duration_seconds"),
+            1
+        );
+        assert_eq!(
+            test.label_of_last("ydb_query_transaction_duration_seconds", "transaction_name")
+                .as_deref(),
+            Some("transfer")
+        );
+    }
+
+    #[test]
+    fn named_query_does_not_eagerly_register_transaction_terminal_series() {
+        let capture = Arc::new(CaptureRecorder::default());
+        let recorder =
+            DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
+        let transaction_duration_before = capture.count("ydb_query_transaction_duration_seconds");
+        let transaction_totals_before = capture.count("ydb_query_transactions_total");
+        let operation_duration_before = capture.count("ydb_query_operation_duration_seconds");
+
+        recorder.query_named_operation(Some("transfer"), "step", true, Duration::from_millis(1));
+
+        assert_eq!(
+            capture.count("ydb_query_transaction_duration_seconds"),
+            transaction_duration_before
+        );
+        assert_eq!(
+            capture.count("ydb_query_transactions_total"),
+            transaction_totals_before
+        );
+        assert_eq!(
+            capture.count("ydb_query_operation_duration_seconds"),
+            operation_duration_before
+        );
+        assert_eq!(
+            capture.count("ydb_query_named_operation_duration_seconds"),
+            1
+        );
+        assert_eq!(recorder.names.dynamic.query_handles.len(), 2);
+    }
+
+    #[test]
     fn evicted_query_name_reregisters_with_its_original_label() {
         let capture = Arc::new(CaptureRecorder::default());
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
 
-        for index in 0..=query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY {
+        for index in 0..=query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
             recorder.query_named_operation(
                 None,
                 &format!("query_{index}"),
@@ -2517,18 +2680,18 @@ mod tests {
         }
         assert_eq!(
             capture.count("ydb_query_named_operation_duration_seconds"),
-            query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY + 1
+            query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY + 1
         );
         assert_eq!(
-            recorder.names.dynamic.query_named.len(),
-            query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY,
+            recorder.names.dynamic.query_handles.len(),
+            query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY,
             "1001 distinct names must not grow the SDK cache beyond its capacity"
         );
 
         recorder.query_named_operation(None, "query_0", true, Duration::from_millis(1));
         assert_eq!(
             capture.count("ydb_query_named_operation_duration_seconds"),
-            query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY + 2,
+            query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY + 2,
             "the oldest entry must have been evicted and registered again"
         );
         assert_eq!(
@@ -2536,7 +2699,7 @@ mod tests {
             Some("query_0".to_string())
         );
         let expected_query_names: std::collections::HashSet<String> = (0
-            ..=query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY)
+            ..=query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY)
             .map(|index| format!("query_{index}"))
             .collect();
         assert!(
@@ -2627,28 +2790,17 @@ mod tests {
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
 
-        for index in 0..=query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY {
+        for index in 0..=query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
             let name = format!("tx_{index}");
             recorder.query_transaction(
                 Some(&name),
                 QueryTransactionResult::Commit,
                 Duration::from_millis(1),
             );
-            recorder.query_operation(
-                Some(&name),
-                QueryOperation::Exec,
-                true,
-                Duration::from_millis(1),
-            );
-            recorder.query_named_operation(Some(&name), "step", true, Duration::from_millis(1));
         }
         assert_eq!(
-            recorder.names.dynamic.query_transactions.len(),
-            query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY
-        );
-        assert_eq!(
-            recorder.names.dynamic.query_operations.len(),
-            query_names::DEFAULT_QUERY_NAME_CACHE_CAPACITY
+            recorder.names.dynamic.query_handles.len(),
+            query_names::DEFAULT_QUERY_HANDLE_CACHE_CAPACITY
         );
 
         let transaction_durations = capture.count("ydb_query_transaction_duration_seconds");
