@@ -62,6 +62,7 @@ jobs:
           cargo check -p ydb --lib --locked
           cargo check -p ydb --lib --locked --all-features
           cargo check -p ydb --lib --locked --no-default-features
+          cargo test -p ydb --locked --no-default-features --test no_metrics
 
       - name: Unused dependencies
         run: |

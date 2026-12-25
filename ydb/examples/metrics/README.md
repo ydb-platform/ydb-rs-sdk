@@ -8,7 +8,7 @@ overriding the port, also update `victoria/scrape.yml`, whose static scrape
 target does not expand environment variables.
 
 The stack ships with a Docker Compose file that starts a local YDB,
-VictoriaMetrics (scraping the example every 5 s), and Grafana with a
+VictoriaMetrics (scraping the example every 1 s), and Grafana with a
 provisioned dashboard — no manual setup needed.
 
 ## Quick start
@@ -151,7 +151,7 @@ can own different connection pools with the same endpoint label, so two active
 entries do not by themselves indicate a leak. Dropping a pool removes only its
 own contribution.
 
-VictoriaMetrics scrapes every 5 s. `rate()` needs prior samples, so a new series
+VictoriaMetrics scrapes every 1 s. `rate()` needs prior samples, so a new series
 has an initial warmup gap. Stopping the exporter creates a real observation
 boundary, and VictoriaMetrics may mark the old series stale; these gaps are not
 missed intermediate scrapes. Use raw counters or `increase()` when diagnosing

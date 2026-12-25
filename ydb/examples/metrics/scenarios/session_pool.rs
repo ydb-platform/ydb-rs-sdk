@@ -66,7 +66,7 @@ async fn burst(connection_string: &str, cancel: &CancellationToken) -> YdbResult
     hold_leases_for_scrape(&client, cancel).await?;
     query_row_burst(&client).await?;
 
-    // Leave the populated pool idle long enough for several 5 s scrapes.
+    // Leave the populated pool idle long enough for several scrapes.
     sleep_observable(cancel, OBSERVATION_WINDOW).await;
 
     // Dropping the driver shuts its pool down (reason="shutdown").
