@@ -407,7 +407,7 @@ impl Drop for SessionPoolInner {
         for mut item in remaining {
             item.record.session.disarm_close_emission();
             self.metrics
-                .session_pool_session_closed(SessionPoolCloseReason::Shutdown);
+                .session_pool_session_closed(SessionPoolCloseReason::PoolGracefulShutdown);
         }
 
         let previous = self
@@ -572,10 +572,13 @@ impl SessionPoolInner {
     /// the session record was dropped while its close emission was armed.
     pub(super) fn record_abnormal_session_close(&self, close_cause: SessionCloseCause) {
         let reason = match close_cause {
-            SessionCloseCause::KeepaliveFailed => SessionPoolCloseReason::KeepaliveFailed,
-            SessionCloseCause::Healthy | SessionCloseCause::Broken => {
-                SessionPoolCloseReason::BadSession
-            }
+            SessionCloseCause::KeepaliveFailed => SessionPoolCloseReason::TransportError,
+            SessionCloseCause::SessionShutdown => SessionPoolCloseReason::SessionShutdown,
+            SessionCloseCause::NodeShutdown => SessionPoolCloseReason::NodeShutdown,
+            SessionCloseCause::AttachClosed => SessionPoolCloseReason::AttachClosed,
+            SessionCloseCause::Healthy
+            | SessionCloseCause::Broken
+            | SessionCloseCause::BadSession => SessionPoolCloseReason::BadSession,
         };
         self.metrics.session_pool_session_closed(reason);
         self.update_session_pool_gauges();
@@ -732,8 +735,8 @@ impl SessionPoolInner {
 
     /// Close every idle session attached to `node_uri` (pessimization / node shutdown).
     ///
-    /// Drained sessions use the `shutdown` close reason: it covers pool-initiated
-    /// shutdown cleanup, while the attach-stream metric reports `node_shutdown`.
+    /// Drained sessions use `node_shutdown`; pool drop uses the distinct
+    /// `pool_graceful_shutdown` reason.
     fn drain_idle_for_node(&self, node_uri: &Uri) {
         let drained = {
             let mut idle = self
@@ -756,10 +759,10 @@ impl SessionPoolInner {
         }
         for mut item in drained {
             // Explicit close site: disarm the abnormal-drop emission so only the
-            // shutdown reason is counted for this session.
+            // node-shutdown reason is counted for this session.
             item.record.session.disarm_close_emission();
             self.metrics
-                .session_pool_session_closed(SessionPoolCloseReason::Shutdown);
+                .session_pool_session_closed(SessionPoolCloseReason::NodeShutdown);
         }
         self.update_session_pool_gauges();
     }
@@ -940,9 +943,20 @@ fn session_close_reason(
 ) -> Option<SessionPoolCloseReason> {
     match close_cause {
         SessionCloseCause::Healthy => {}
-        SessionCloseCause::Broken => return Some(SessionPoolCloseReason::BadSession),
+        SessionCloseCause::Broken | SessionCloseCause::BadSession => {
+            return Some(SessionPoolCloseReason::BadSession);
+        }
         SessionCloseCause::KeepaliveFailed => {
-            return Some(SessionPoolCloseReason::KeepaliveFailed);
+            return Some(SessionPoolCloseReason::TransportError);
+        }
+        SessionCloseCause::SessionShutdown => {
+            return Some(SessionPoolCloseReason::SessionShutdown);
+        }
+        SessionCloseCause::NodeShutdown => {
+            return Some(SessionPoolCloseReason::NodeShutdown);
+        }
+        SessionCloseCause::AttachClosed => {
+            return Some(SessionPoolCloseReason::AttachClosed);
         }
     }
     if settings.item_usage_limit > 0 && use_count >= settings.item_usage_limit {
@@ -952,7 +966,7 @@ fn session_close_reason(
         return Some(SessionPoolCloseReason::MaxAge);
     }
     if settings.idle_ttl > Duration::ZERO && last_used.elapsed() >= settings.idle_ttl {
-        return Some(SessionPoolCloseReason::IdleTtl);
+        return Some(SessionPoolCloseReason::PoolIdleTimeout);
     }
     None
 }
@@ -1157,7 +1171,7 @@ mod unit_tests {
                 last_used,
                 SessionCloseCause::KeepaliveFailed
             ),
-            Some(SessionPoolCloseReason::KeepaliveFailed)
+            Some(SessionPoolCloseReason::TransportError)
         );
     }
 }

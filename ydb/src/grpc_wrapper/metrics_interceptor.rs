@@ -592,16 +592,16 @@ mod tests {
 
         assert_eq!(
             recorder.counter_value_with_label(
-                "ydb_grpc_requests_total",
+                "ydb.grpc.client.requests",
                 "grpc_code",
                 "unavailable"
             ),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
         for (label, expected) in [
@@ -610,7 +610,7 @@ mod tests {
         ] {
             assert_eq!(
                 recorder
-                    .label_of_last("ydb_grpc_requests_total", label)
+                    .label_of_last("ydb.grpc.client.requests", label)
                     .as_deref(),
                 Some(expected)
             );
@@ -645,53 +645,53 @@ mod tests {
             )
             .expect("response must pass through");
         assert_eq!(
-            recorder.counter_value("ydb_grpc_requests_total"),
+            recorder.counter_value("ydb.grpc.client.requests"),
             0,
             "response headers must not complete the RPC before its trailers"
         );
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             0
         );
 
         consume_body(response).await;
         assert_eq!(
-            recorder.counter_value("ydb_grpc_requests_total"),
+            recorder.counter_value("ydb.grpc.client.requests"),
             1,
-            "each completed RPC must increment ydb_grpc_requests_total exactly once"
+            "each completed RPC must increment ydb.grpc.client.requests exactly once"
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "service")
+                .label_of_last("ydb.grpc.client.requests", "service")
                 .as_deref(),
             Some("ydb.api.v1.TableService")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "method")
+                .label_of_last("ydb.grpc.client.requests", "method")
                 .as_deref(),
             Some("ExecuteQuery")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "endpoint")
+                .label_of_last("ydb.grpc.client.requests", "endpoint")
                 .as_deref(),
             Some("host:2135")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "grpc_code")
+                .label_of_last("ydb.grpc.client.requests", "grpc_code")
                 .as_deref(),
             Some("ok")
         );
 
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1,
             "duration must be recorded once per RPC"
         );
         assert_eq!(
-            recorder.counter_value("ydb_grpc_errors_total"),
+            recorder.counter_value("ydb.grpc.client.errors"),
             0,
             "successful RPC must not count as transport error"
         );
@@ -712,19 +712,19 @@ mod tests {
                 Ok(response_with_frames(&[], vec![data(), trailers(13)])),
             )
             .expect("response must pass through");
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
 
         consume_body(response).await;
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "internal"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "internal"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
     }
 
     #[tokio::test]
@@ -744,7 +744,7 @@ mod tests {
                 )),
             )
             .expect("response must pass through");
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
 
         let error = response
             .into_body()
@@ -755,18 +755,18 @@ mod tests {
         assert_eq!(error.message(), "body failed");
         assert_eq!(
             recorder.counter_value_with_label(
-                "ydb_grpc_requests_total",
+                "ydb.grpc.client.requests",
                 "grpc_code",
                 "unavailable"
             ),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
     }
 
     #[tokio::test]
@@ -799,14 +799,14 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "after terminal");
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "ok"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "ok"),
             1,
             "the first terminal trailers must determine the recorded status"
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 0);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
     }
@@ -815,13 +815,13 @@ mod tests {
     async fn http_200_without_grpc_status_is_recorded_as_unknown() {
         let recorder = consume_query_rpc(http::StatusCode::OK, Vec::new()).await;
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "unknown"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "unknown"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
     }
@@ -831,11 +831,11 @@ mod tests {
         let recorder =
             consume_query_rpc(http::StatusCode::SERVICE_UNAVAILABLE, vec![trailers(13)]).await;
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "internal"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "internal"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
     }
 
     #[tokio::test]
@@ -853,9 +853,12 @@ mod tests {
             (http::StatusCode::GATEWAY_TIMEOUT, "unavailable"),
         ] {
             let recorder = consume_query_rpc(status, Vec::new()).await;
-            let mapped =
-                recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", expected);
-            let requests = recorder.counter_value("ydb_grpc_requests_total");
+            let mapped = recorder.counter_value_with_label(
+                "ydb.grpc.client.requests",
+                "grpc_code",
+                expected,
+            );
+            let requests = recorder.counter_value("ydb.grpc.client.requests");
             if mapped != 1 || requests != 1 {
                 failures.push(format!(
                     "HTTP {status}: expected grpc_code={expected} and one request; \
@@ -880,12 +883,12 @@ mod tests {
             )
             .await;
             let unknown = recorder.counter_value_with_label(
-                "ydb_grpc_requests_total",
+                "ydb.grpc.client.requests",
                 "grpc_code",
                 "unknown",
             );
-            let requests = recorder.counter_value("ydb_grpc_requests_total");
-            let errors = recorder.counter_value("ydb_grpc_errors_total");
+            let requests = recorder.counter_value("ydb.grpc.client.requests");
+            let errors = recorder.counter_value("ydb.grpc.client.errors");
             if unknown != 1 || requests != 1 || errors != 1 {
                 failures.push(format!(
                     "grpc-status {value:?}: expected unknown/requests/errors = 1/1/1; \
@@ -915,12 +918,12 @@ mod tests {
 
         drop(metadata);
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "cancelled"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "cancelled"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
     }
@@ -940,16 +943,16 @@ mod tests {
         let response = interceptor
             .on_feature_poll_ready(&mut metadata, Ok(fake_response(&[])))
             .expect("response must pass through");
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
 
         drop(response);
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "grpc_code", "cancelled"),
+            recorder.counter_value_with_label("ydb.grpc.client.requests", "grpc_code", "cancelled"),
             1
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
     }
@@ -972,15 +975,15 @@ mod tests {
 
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "grpc_code")
+                .label_of_last("ydb.grpc.client.requests", "grpc_code")
                 .as_deref(),
             Some("unavailable"),
             "grpc-status header must map to the gRPC code label"
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_errors_total", "grpc_code")
+                .label_of_last("ydb.grpc.client.errors", "grpc_code")
                 .as_deref(),
             Some("unavailable")
         );
@@ -1008,15 +1011,15 @@ mod tests {
         let _ = interceptor
             .on_feature_poll_ready(&mut metadata, Err(InterceptorError::Transport(error)));
 
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "grpc_code")
+                .label_of_last("ydb.grpc.client.requests", "grpc_code")
                 .as_deref(),
             Some("unavailable"),
             "transport failure must map to the unavailable code"
         );
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
     }
 
     #[test]
@@ -1033,13 +1036,13 @@ mod tests {
 
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "service")
+                .label_of_last("ydb.grpc.client.requests", "service")
                 .as_deref(),
             Some("weird.service")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_requests_total", "method")
+                .label_of_last("ydb.grpc.client.requests", "method")
                 .as_deref(),
             Some("path")
         );

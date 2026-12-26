@@ -14,49 +14,48 @@ use crate::client_metrics::{
 
 const DEFAULT_DRIVER_NAME: &str = "main";
 
-/// HELP text for `ydb_query_operations_total`.
+/// HELP text for `ydb.query.operation.completed`.
 pub(crate) const QUERY_OPERATIONS_TOTAL_DESCRIPTION: &str =
     "ydb query operations by operation and result";
-/// HELP text for `ydb_query_operation_duration_seconds`.
+/// HELP text for `ydb.query.operation.duration`.
 pub(crate) const QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION: &str =
     "ydb query operation duration";
-/// HELP text for `ydb_query_result_rows`.
+/// HELP text for `ydb.query.operation.result.rows`.
 pub(crate) const QUERY_RESULT_ROWS_DESCRIPTION: &str = "ydb query result rows";
-/// HELP text for `ydb_query_result_bytes`.
+/// HELP text for `ydb.query.operation.result.bytes`.
 pub(crate) const QUERY_RESULT_BYTES_DESCRIPTION: &str = "ydb query approximate result bytes";
-/// HELP text for `ydb_query_transactions_total`.
+/// HELP text for `ydb.query.transaction.completed`.
 pub(crate) const QUERY_TRANSACTIONS_TOTAL_DESCRIPTION: &str = "ydb retried transactions by result";
-/// HELP text for `ydb_query_transaction_duration_seconds`.
+/// HELP text for `ydb.client.retry.duration`.
 pub(crate) const QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION: &str =
     "ydb retried transaction duration including all attempts";
-/// HELP text for `ydb_query_errors_total`.
+/// HELP text for `ydb.query.operation.failed`.
 pub(crate) const QUERY_ERRORS_TOTAL_DESCRIPTION: &str = "ydb query errors by operation and status";
-/// HELP text for `ydb_query_transaction_retries_total`.
+/// HELP text for `ydb.query.transaction.retry.started`.
 pub(crate) const QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION: &str =
     "ydb query transaction retries started, by previous error status";
-/// HELP text for `ydb_query_named_operations_total`.
+/// HELP text for `ydb.query.named.operation.completed`.
 pub(crate) const QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION: &str =
     "ydb named query operations by result";
-/// HELP text for `ydb_query_named_operation_duration_seconds`.
+/// HELP text for `ydb.query.named.operation.duration`.
 pub(crate) const QUERY_NAMED_OPERATION_DURATION_SECONDS_DESCRIPTION: &str =
     "ydb named query operation duration";
-/// HELP text for `ydb_query_named_errors_total`.
+/// HELP text for `ydb.query.named.operation.failed`.
 pub(crate) const QUERY_NAMED_ERRORS_TOTAL_DESCRIPTION: &str = "ydb named query errors by status";
-/// HELP text for `ydb_query_named_result_rows`.
+/// HELP text for `ydb.query.named.result.rows`.
 pub(crate) const QUERY_NAMED_RESULT_ROWS_DESCRIPTION: &str = "ydb named query result rows";
-/// HELP text for `ydb_query_named_result_bytes`.
+/// HELP text for `ydb.query.named.result.bytes`.
 pub(crate) const QUERY_NAMED_RESULT_BYTES_DESCRIPTION: &str =
     "ydb named query approximate result bytes";
 
-/// HELP text shared by every state in `ydb_session_pool_sessions`.
-const SESSION_POOL_SESSIONS_DESCRIPTION: &str =
-    "ydb session pool entries by state (idle, active, creating)";
+/// HELP text shared by every state in `ydb.query.session.count`.
+const SESSION_POOL_SESSIONS_DESCRIPTION: &str = "ydb session pool entries by state (idle, used)";
 
-/// Number of `result` label values for `ydb_query_operations_total`; sizes its
+/// Number of `result` label values for `ydb.query.operation.completed`; sizes its
 /// per-operation handle arrays. Indexed by `usize::from(!ok)`.
 pub(crate) const QUERY_RESULT_COUNT: usize = 2;
 
-/// `result` label values for `ydb_query_operations_total`.
+/// `result` label values for `ydb.query.operation.completed`.
 pub(crate) const QUERY_RESULT_LABELS: [&str; QUERY_RESULT_COUNT] = ["ok", "error"];
 
 /// Static label prefix shared by every series of one recorder: the driver
@@ -75,6 +74,27 @@ pub(crate) fn base_labels(
             .map(|(key, value)| MetricLabel::new(key, value)),
     );
     labels
+}
+
+/// Target identity required by canonical YDB client and session-pool metrics.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MetricsTarget {
+    endpoint: String,
+    database: String,
+}
+
+impl MetricsTarget {
+    pub(crate) fn new(endpoint: String, database: String) -> Self {
+        Self { endpoint, database }
+    }
+
+    fn pool_name(&self) -> String {
+        format!(
+            "{}/{}",
+            self.endpoint.trim_end_matches('/'),
+            self.database.trim_start_matches('/')
+        )
+    }
 }
 
 /// Append `transaction_name` after the static and operation-specific labels.
@@ -165,220 +185,251 @@ pub(crate) struct MetricsNames {
     /// Static label prefix (driver name + extra labels), prepended to dynamic
     /// series labels when their handles are first registered.
     base_labels: Vec<MetricLabel>,
+    target: MetricsTarget,
     backend: Arc<dyn MetricsBackend>,
 }
 
 impl MetricsNames {
-    pub fn new(base: Vec<MetricLabel>, backend: Arc<dyn MetricsBackend>) -> Self {
-        Self::from_base(&base, backend)
+    pub(crate) fn new_with_target(
+        base: Vec<MetricLabel>,
+        target: MetricsTarget,
+        backend: Arc<dyn MetricsBackend>,
+    ) -> Self {
+        Self::from_base(&base, target, backend)
     }
 
-    fn from_base(base: &[MetricLabel], backend: Arc<dyn MetricsBackend>) -> Self {
+    fn from_base(
+        base: &[MetricLabel],
+        target: MetricsTarget,
+        backend: Arc<dyn MetricsBackend>,
+    ) -> Self {
         let labeled = |name: &'static str, value: &'static str| {
             let mut labels = base.to_vec();
             labels.push(MetricLabel::new(name, value));
             labels
         };
-        let labeled2 = |name1: &'static str,
-                        value1: &'static str,
-                        name2: &'static str,
-                        value2: &'static str| {
+        let session_labels = |dynamic: Vec<MetricLabel>| {
             let mut labels = base.to_vec();
-            labels.push(MetricLabel::new(name1, value1));
-            labels.push(MetricLabel::new(name2, value2));
+            labels.push(MetricLabel::new(
+                "ydb.query.session.pool.name",
+                target.pool_name(),
+            ));
+            labels.extend(dynamic);
+            labels
+        };
+        let session_labeled = |name: &'static str, value: &'static str| {
+            session_labels(vec![MetricLabel::new(name, value)])
+        };
+        let client_labels = |operation_name: &'static str, dynamic: Vec<MetricLabel>| {
+            let mut labels = base.to_vec();
+            labels.push(MetricLabel::new("database", target.database.clone()));
+            labels.push(MetricLabel::new("endpoint", target.endpoint.clone()));
+            labels.push(MetricLabel::new("operation.name", operation_name));
+            labels.extend(dynamic);
+            labels
+        };
+        let query_labels = |operation: QueryOperation, dynamic: Vec<MetricLabel>| {
+            let mut labels = base.to_vec();
+            labels.push(MetricLabel::new(
+                "operation.name",
+                operation.operation_name(),
+            ));
+            labels.push(MetricLabel::new(
+                "query.operation",
+                QueryOperation::LABELS[operation.index()],
+            ));
+            labels.extend(dynamic);
             labels
         };
         let backend_ref = backend.as_ref();
         Self {
             client_new_counter: counter(
                 backend_ref,
-                "ydb_new_client_counter",
+                "ydb.client.driver.created",
                 MetricUnit::Count,
                 "ydb new client counter",
                 base,
             ),
             client_new_table_client_counter: counter(
                 backend_ref,
-                "ydb_new_table_client_counter",
+                "ydb.client.table.created",
                 MetricUnit::Count,
                 "ydb new table client counter",
                 base,
             ),
             client_new_query_client_counter: counter(
                 backend_ref,
-                "ydb_new_query_client_counter",
+                "ydb.client.query.created",
                 MetricUnit::Count,
                 "ydb new query client counter",
                 base,
             ),
             client_new_scheme_client_counter: counter(
                 backend_ref,
-                "ydb_new_scheme_client_counter",
+                "ydb.client.scheme.created",
                 MetricUnit::Count,
                 "ydb new scheme client counter",
                 base,
             ),
             client_new_topic_client_counter: counter(
                 backend_ref,
-                "ydb_new_topic_client_counter",
+                "ydb.client.topic.created",
                 MetricUnit::Count,
                 "ydb new topic client counter",
                 base,
             ),
             client_query_row_counter: counter(
                 backend_ref,
-                "ydb_client_query_row_counter",
+                "ydb.client.query.row.calls",
                 MetricUnit::Count,
                 "ydb client query row counter",
                 base,
             ),
             client_transaction_query_row_counter: counter(
                 backend_ref,
-                "ydb_client_transaction_query_row_counter",
+                "ydb.client.transaction.query.row.calls",
                 MetricUnit::Count,
                 "ydb client transaction query row counter",
                 base,
             ),
             client_transaction_exec_counter: counter(
                 backend_ref,
-                "ydb_client_transaction_exec_counter",
+                "ydb.client.transaction.exec.calls",
                 MetricUnit::Count,
                 "ydb client transaction exec counter",
                 base,
             ),
             client_transaction_commit_counter: counter(
                 backend_ref,
-                "ydb_client_transaction_commit_counter",
+                "ydb.client.transaction.commit.calls",
                 MetricUnit::Count,
                 "ydb client transaction commit counter",
                 base,
             ),
             client_transaction_rollback_counter: counter(
                 backend_ref,
-                "ydb_client_transaction_rollback_counter",
+                "ydb.client.transaction.rollback.calls",
                 MetricUnit::Count,
                 "ydb client transaction rollback counter",
                 base,
             ),
             client_row_query_time_histogram: histogram(
                 backend_ref,
-                "ydb_row_query_time_histogram",
+                "ydb.client.retry.duration",
                 MetricUnit::Seconds,
-                "ydb row query time histogram",
-                base,
+                "ydb non-transactional row query retry duration",
+                &client_labels("ExecuteQuery", Vec::new()),
             ),
             client_transaction_row_query_time_histogram: histogram(
                 backend_ref,
-                "ydb_transaction_row_query_time_histogram",
+                "ydb.client.operation.duration",
                 MetricUnit::Seconds,
-                "ydb transaction row query time histogram",
-                base,
+                "ydb interactive transaction row query attempt duration",
+                &client_labels("ExecuteQuery", Vec::new()),
             ),
             session_pool_sessions_idle: gauge(
                 backend_ref,
-                "ydb_session_pool_sessions",
+                "ydb.query.session.count",
                 MetricUnit::Count,
                 SESSION_POOL_SESSIONS_DESCRIPTION,
-                &labeled("state", "idle"),
+                &session_labeled("ydb.query.session.state", "idle"),
             ),
             session_pool_sessions_active: gauge(
                 backend_ref,
-                "ydb_session_pool_sessions",
+                "ydb.query.session.count",
                 MetricUnit::Count,
                 SESSION_POOL_SESSIONS_DESCRIPTION,
-                &labeled("state", "active"),
+                &session_labeled("ydb.query.session.state", "used"),
             ),
             session_pool_sessions_creating: gauge(
                 backend_ref,
-                "ydb_session_pool_sessions",
+                "ydb.query.session.creating",
                 MetricUnit::Count,
-                SESSION_POOL_SESSIONS_DESCRIPTION,
-                &labeled("state", "creating"),
+                "ydb session pool session creations in flight",
+                &session_labels(Vec::new()),
             ),
             session_pool_size_limit: gauge(
                 backend_ref,
-                "ydb_session_pool_size_limit",
+                "ydb.query.session.max",
                 MetricUnit::Count,
                 "ydb session pool size limit",
-                base,
+                &session_labels(Vec::new()),
             ),
             session_pool_pending_requests: gauge(
                 backend_ref,
-                "ydb_session_pool_pending_requests",
+                "ydb.query.session.acquire.pending",
                 MetricUnit::Count,
                 "ydb session pool callers waiting for a session",
-                base,
+                &session_labels(Vec::new()),
             ),
             session_pool_acquire_total: std::array::from_fn(|i| {
                 counter(
                     backend_ref,
-                    "ydb_session_pool_acquire_total",
+                    "ydb.query.session.acquire.completed",
                     MetricUnit::Count,
                     "ydb session pool acquire attempts by result",
-                    &labeled("result", SessionPoolAcquireResult::LABELS[i]),
+                    &session_labeled("result", SessionPoolAcquireResult::LABELS[i]),
                 )
             }),
             session_pool_acquire_seconds: std::array::from_fn(|i| {
                 histogram(
                     backend_ref,
-                    "ydb_session_pool_acquire_seconds",
+                    "ydb.query.session.acquire.duration",
                     MetricUnit::Seconds,
                     "ydb session pool acquire duration by result",
-                    &labeled("result", SessionPoolAcquireResult::LABELS[i]),
+                    &session_labeled("result", SessionPoolAcquireResult::LABELS[i]),
                 )
             }),
             session_pool_session_create_seconds: histogram(
                 backend_ref,
-                "ydb_session_pool_session_create_seconds",
+                "ydb.query.session.create_time",
                 MetricUnit::Seconds,
                 "ydb session pool session creation duration",
-                base,
+                &session_labels(Vec::new()),
             ),
             session_pool_sessions_created_total: counter(
                 backend_ref,
-                "ydb_session_pool_sessions_created_total",
+                "ydb.query.session.created",
                 MetricUnit::Count,
                 "ydb session pool sessions created",
-                base,
+                &session_labels(Vec::new()),
             ),
             session_pool_sessions_closed_total: std::array::from_fn(|i| {
                 counter(
                     backend_ref,
-                    "ydb_session_pool_sessions_closed_total",
+                    SessionPoolCloseReason::METRIC_NAMES[i],
                     MetricUnit::Count,
-                    "ydb session pool sessions closed by reason",
-                    &labeled("reason", SessionPoolCloseReason::LABELS[i]),
+                    "ydb session pool sessions closed or retired by reason",
+                    &session_labeled("reason", SessionPoolCloseReason::LABELS[i]),
                 )
             }),
             session_pool_session_use_seconds: histogram(
                 backend_ref,
-                "ydb_session_pool_session_use_seconds",
+                "ydb.query.session.use.duration",
                 MetricUnit::Seconds,
                 "ydb session pool session lease duration",
-                base,
+                &session_labels(Vec::new()),
             ),
             session_pool_attach_stream_closed_total: std::array::from_fn(|i| {
                 counter(
                     backend_ref,
-                    "ydb_session_pool_attach_stream_closed_total",
+                    "ydb.query.session.attach_stream.closed",
                     MetricUnit::Count,
                     "ydb session pool AttachSession stream closures by reason",
-                    &labeled("reason", SessionPoolAttachStreamCloseReason::LABELS[i]),
+                    &session_labeled("reason", SessionPoolAttachStreamCloseReason::LABELS[i]),
                 )
             }),
             query_operations_total: std::array::from_fn(|op| {
                 std::array::from_fn(|result| {
                     counter(
                         backend_ref,
-                        "ydb_query_operations_total",
+                        "ydb.query.operation.completed",
                         MetricUnit::Count,
                         QUERY_OPERATIONS_TOTAL_DESCRIPTION,
                         &with_transaction_name(
-                            labeled2(
-                                "operation",
-                                QueryOperation::LABELS[op],
-                                "result",
-                                QUERY_RESULT_LABELS[result],
+                            query_labels(
+                                QueryOperation::ALL[op],
+                                vec![MetricLabel::new("result", QUERY_RESULT_LABELS[result])],
                             ),
                             "",
                         ),
@@ -388,34 +439,34 @@ impl MetricsNames {
             query_operation_duration_seconds: std::array::from_fn(|op| {
                 histogram(
                     backend_ref,
-                    "ydb_query_operation_duration_seconds",
+                    "ydb.query.operation.duration",
                     MetricUnit::Seconds,
                     QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION,
-                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
+                    &with_transaction_name(query_labels(QueryOperation::ALL[op], Vec::new()), ""),
                 )
             }),
             query_result_rows: std::array::from_fn(|op| {
                 histogram(
                     backend_ref,
-                    "ydb_query_result_rows",
+                    "ydb.query.operation.result.rows",
                     MetricUnit::Count,
                     QUERY_RESULT_ROWS_DESCRIPTION,
-                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
+                    &with_transaction_name(query_labels(QueryOperation::ALL[op], Vec::new()), ""),
                 )
             }),
             query_result_bytes: std::array::from_fn(|op| {
                 histogram(
                     backend_ref,
-                    "ydb_query_result_bytes",
+                    "ydb.query.operation.result.bytes",
                     MetricUnit::Bytes,
                     QUERY_RESULT_BYTES_DESCRIPTION,
-                    &with_transaction_name(labeled("operation", QueryOperation::LABELS[op]), ""),
+                    &with_transaction_name(query_labels(QueryOperation::ALL[op], Vec::new()), ""),
                 )
             }),
             query_transactions_total: std::array::from_fn(|result| {
                 counter(
                     backend_ref,
-                    "ydb_query_transactions_total",
+                    "ydb.query.transaction.completed",
                     MetricUnit::Count,
                     QUERY_TRANSACTIONS_TOTAL_DESCRIPTION,
                     &with_transaction_name(
@@ -426,13 +477,14 @@ impl MetricsNames {
             }),
             query_transaction_duration_seconds: histogram(
                 backend_ref,
-                "ydb_query_transaction_duration_seconds",
+                "ydb.client.retry.duration",
                 MetricUnit::Seconds,
                 QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
-                &with_transaction_name(base.to_vec(), ""),
+                &with_transaction_name(client_labels("RetryTransaction", Vec::new()), ""),
             ),
             dynamic: DynamicCaches::default(),
             base_labels: base.to_vec(),
+            target,
             backend,
         }
     }
@@ -441,6 +493,37 @@ impl MetricsNames {
     /// static labels first, then the series' dynamic labels.
     pub(crate) fn dynamic_labels(&self, dynamic: Vec<MetricLabel>) -> Vec<MetricLabel> {
         let mut labels = self.base_labels.clone();
+        labels.extend(dynamic);
+        labels
+    }
+
+    pub(crate) fn client_operation_labels(
+        &self,
+        operation_name: &'static str,
+        dynamic: Vec<MetricLabel>,
+    ) -> Vec<MetricLabel> {
+        let mut labels = self.base_labels.clone();
+        labels.push(MetricLabel::new("database", self.target.database.clone()));
+        labels.push(MetricLabel::new("endpoint", self.target.endpoint.clone()));
+        labels.push(MetricLabel::new("operation.name", operation_name));
+        labels.extend(dynamic);
+        labels
+    }
+
+    pub(crate) fn query_operation_labels(
+        &self,
+        operation: QueryOperation,
+        dynamic: Vec<MetricLabel>,
+    ) -> Vec<MetricLabel> {
+        let mut labels = self.base_labels.clone();
+        labels.push(MetricLabel::new(
+            "operation.name",
+            operation.operation_name(),
+        ));
+        labels.push(MetricLabel::new(
+            "query.operation",
+            QueryOperation::LABELS[operation.index()],
+        ));
         labels.extend(dynamic);
         labels
     }
@@ -473,5 +556,238 @@ impl MetricsNames {
         labels: &[MetricLabel],
     ) -> HistogramHandle {
         histogram(self.backend.as_ref(), name, unit, description, labels)
+    }
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod prometheus_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
+
+    use super::{MetricsNames, MetricsTarget, base_labels};
+    use crate::client_metrics::backend::{MetricDescription, MetricsBackend};
+    use crate::client_metrics::metrics_facade::MetricsFacadeBackend;
+    use crate::client_metrics::tests::{CapturedMetricKind, full_catalog_expectations};
+    use crate::client_metrics::{QueryOperation, QueryTransactionResult};
+
+    #[track_caller]
+    fn assert_exposition_line(rendered: &str, expected: &str) {
+        assert_eq!(
+            rendered.lines().filter(|line| *line == expected).count(),
+            1,
+            "expected exactly one {expected:?} in Prometheus exposition:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn prometheus_exposition_uses_translated_otel_names_and_labels() {
+        let recorder = Arc::new(
+            PrometheusBuilder::new()
+                .set_buckets_for_metric(Matcher::Suffix(".duration".to_string()), &[0.1, 0.5, 1.0])
+                .expect("duration bucket matcher")
+                .build_recorder(),
+        );
+        let handle = recorder.handle();
+        let backend: Arc<dyn MetricsBackend> = Arc::new(MetricsFacadeBackend::local(recorder));
+        let metrics = MetricsNames::new_with_target(
+            base_labels(Some("exporter-test".to_string()), Vec::new()),
+            MetricsTarget::new("localhost:2136".to_string(), "/local".to_string()),
+            backend,
+        );
+
+        metrics.client_new_counter.increment(1);
+        metrics.session_pool_sessions_active.set(2.0);
+        metrics.query_operations_total[QueryOperation::Exec.index()][0].increment(1);
+        metrics.client_row_query_time_histogram.record(0.1);
+        metrics.query_transaction_duration_seconds.record(0.25);
+        metrics.query_transactions_total[QueryTransactionResult::Commit.index()].increment(1);
+
+        let rendered = handle.render();
+        for expected in [
+            "# TYPE ydb_client_driver_created counter",
+            "ydb_client_driver_created{driver_name=\"exporter-test\"} 1",
+            "# TYPE ydb_query_session_count gauge",
+            "ydb_query_session_pool_name=\"localhost:2136/local\"",
+            "ydb_query_session_state=\"used\"",
+            "database=\"/local\"",
+            "endpoint=\"localhost:2136\"",
+            "# TYPE ydb_query_operation_completed counter",
+            "operation_name=\"ExecuteQuery\"",
+            "query_operation=\"exec\"",
+            "# TYPE ydb_client_retry_duration histogram",
+            "ydb_client_retry_duration_bucket",
+            "operation_name=\"RetryTransaction\"",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in Prometheus exposition:\n{rendered}"
+            );
+        }
+        for expected in [
+            "# HELP ydb_client_driver_created ydb new client counter",
+            "# HELP ydb_query_session_count ydb session pool entries by state (idle, used)",
+            "# HELP ydb_query_operation_completed ydb query operations by operation and result",
+            "# HELP ydb_query_transaction_completed ydb retried transactions by result",
+            "# HELP ydb_client_retry_duration ydb retried transaction duration including all attempts",
+            "ydb_client_driver_created{driver_name=\"exporter-test\"} 1",
+            "ydb_query_session_count{driver_name=\"exporter-test\",ydb_query_session_pool_name=\"localhost:2136/local\",ydb_query_session_state=\"used\"} 2",
+            "ydb_query_operation_completed{driver_name=\"exporter-test\",operation_name=\"ExecuteQuery\",query_operation=\"exec\",result=\"ok\",transaction_name=\"\"} 1",
+            "ydb_query_transaction_completed{driver_name=\"exporter-test\",result=\"commit\",transaction_name=\"\"} 1",
+        ] {
+            assert_exposition_line(&rendered, expected);
+        }
+
+        let non_transaction_labels = "driver_name=\"exporter-test\",database=\"/local\",endpoint=\"localhost:2136\",operation_name=\"ExecuteQuery\"";
+        let transaction_labels = "driver_name=\"exporter-test\",database=\"/local\",endpoint=\"localhost:2136\",operation_name=\"RetryTransaction\",transaction_name=\"\"";
+        for (le, non_transaction_count, transaction_count) in
+            [("0.1", 1, 0), ("0.5", 1, 1), ("1", 1, 1), ("+Inf", 1, 1)]
+        {
+            for (labels, count) in [
+                (non_transaction_labels, non_transaction_count),
+                (transaction_labels, transaction_count),
+            ] {
+                assert_exposition_line(
+                    &rendered,
+                    &format!("ydb_client_retry_duration_bucket{{{labels},le=\"{le}\"}} {count}"),
+                );
+            }
+        }
+        for (labels, sum) in [
+            (non_transaction_labels, "0.1"),
+            (transaction_labels, "0.25"),
+        ] {
+            assert_exposition_line(
+                &rendered,
+                &format!("ydb_client_retry_duration_sum{{{labels}}} {sum}"),
+            );
+            assert_exposition_line(
+                &rendered,
+                &format!("ydb_client_retry_duration_count{{{labels}}} 1"),
+            );
+        }
+
+        for unexpected in [
+            "ydb_client_driver_created_total",
+            "ydb_client_retry_duration_seconds",
+            "ydb_query_operation_result_bytes_bytes",
+            "ydb_new_client_counter",
+        ] {
+            assert!(
+                !rendered.contains(unexpected),
+                "unexpected {unexpected:?} in Prometheus exposition:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn prometheus_catalog_has_no_name_collisions_or_suffix_rewriting() {
+        let mut builder = PrometheusBuilder::new();
+        for matcher in [
+            Matcher::Suffix(".duration".to_string()),
+            Matcher::Suffix(".create_time".to_string()),
+        ] {
+            builder = builder
+                .set_buckets_for_metric(matcher, &[0.1, 1.0])
+                .expect("duration bucket matcher");
+        }
+        for name in [
+            "ydb.query.operation.result.rows",
+            "ydb.query.operation.result.bytes",
+            "ydb.query.named.result.rows",
+            "ydb.query.named.result.bytes",
+        ] {
+            builder = builder
+                .set_buckets_for_metric(Matcher::Full(name.to_string()), &[1.0, 10.0])
+                .expect("result size bucket matcher");
+        }
+        let recorder = Arc::new(builder.build_recorder());
+        let handle = recorder.handle();
+        let backend: Arc<dyn MetricsBackend> = Arc::new(MetricsFacadeBackend::local(recorder));
+        let catalog = full_catalog_expectations();
+        let translated = catalog
+            .iter()
+            .map(|(name, _, _)| name.replace('.', "_"))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(translated.len(), 42);
+
+        for (name, kind, unit) in &catalog {
+            let description = MetricDescription::new(*name, *unit, "catalog test metric");
+            match kind {
+                CapturedMetricKind::Counter => {
+                    backend.register_counter(&description, &[]).increment(1);
+                }
+                CapturedMetricKind::Gauge => {
+                    backend.register_gauge(&description, &[]).set(1.0);
+                }
+                CapturedMetricKind::Histogram => {
+                    backend.register_histogram(&description, &[]).record(0.5);
+                }
+            }
+        }
+
+        let rendered = handle.render();
+        for (name, kind, _) in catalog {
+            let translated_name = name.replace('.', "_");
+            let metric_type = match kind {
+                CapturedMetricKind::Counter => "counter",
+                CapturedMetricKind::Gauge => "gauge",
+                CapturedMetricKind::Histogram => "histogram",
+            };
+            assert_exposition_line(
+                &rendered,
+                &format!("# HELP {translated_name} catalog test metric"),
+            );
+            assert_exposition_line(
+                &rendered,
+                &format!("# TYPE {translated_name} {metric_type}"),
+            );
+            match kind {
+                CapturedMetricKind::Counter | CapturedMetricKind::Gauge => {
+                    assert_exposition_line(&rendered, &format!("{translated_name} 1"));
+                }
+                CapturedMetricKind::Histogram => {
+                    assert_exposition_line(&rendered, &format!("{translated_name}_sum 0.5"));
+                    assert_exposition_line(&rendered, &format!("{translated_name}_count 1"));
+                    let finite_buckets: &[(&str, u64)] = if matches!(
+                        name,
+                        "ydb.query.operation.result.rows"
+                            | "ydb.query.operation.result.bytes"
+                            | "ydb.query.named.result.rows"
+                            | "ydb.query.named.result.bytes"
+                    ) {
+                        &[("1", 1), ("10", 1)]
+                    } else {
+                        &[("0.1", 0), ("1", 1)]
+                    };
+                    for (le, count) in finite_buckets
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(("+Inf", 1)))
+                    {
+                        assert_exposition_line(
+                            &rendered,
+                            &format!("{translated_name}_bucket{{le=\"{le}\"}} {count}"),
+                        );
+                    }
+                }
+            }
+        }
+        for prefix in ["# HELP ", "# TYPE "] {
+            assert_eq!(
+                rendered
+                    .lines()
+                    .filter(|line| line.starts_with(prefix))
+                    .count(),
+                42
+            );
+        }
+        for unexpected in ["_duration_seconds", "_result_bytes_bytes", "_created_total"] {
+            assert!(
+                !rendered.contains(unexpected),
+                "unexpected suffix {unexpected:?} in Prometheus catalog:\n{rendered}"
+            );
+        }
     }
 }

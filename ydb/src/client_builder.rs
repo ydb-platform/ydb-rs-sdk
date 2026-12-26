@@ -1,7 +1,7 @@
 use crate::client_common::{DBCredentials, TokenCache};
 use crate::client_metrics::{
     DRIVER_NAME_LABEL_KEY, DefaultMetricsRecorder, MetricsBackend, MetricsDetail, MetricsRecorder,
-    RESERVED_METRIC_LABEL_KEYS,
+    RESERVED_METRIC_LABEL_KEYS, names::MetricsTarget,
 };
 use crate::client_topic::compression::Executor;
 use crate::credentials::{
@@ -282,9 +282,20 @@ impl ClientBuilder {
     pub async fn build(mut self) -> YdbResult<Client> {
         validate_metrics_labels(&self.metrics_labels)?;
 
-        let metrics_backend = DefaultMetricsRecorder::from_parts(
+        let metrics_endpoint = Uri::from_str(self.endpoint.as_str())?
+            .authority()
+            .map(|authority| authority.as_str().to_string())
+            .ok_or_else(|| {
+                YdbError::custom(format!(
+                    "metrics endpoint has no authority: '{}'",
+                    self.endpoint
+                ))
+            })?;
+        let metrics_target = MetricsTarget::new(metrics_endpoint, self.database.clone());
+        let metrics_backend = DefaultMetricsRecorder::from_parts_with_target(
             self.driver_name.take(),
             std::mem::take(&mut self.metrics_labels),
+            metrics_target,
             self.metrics_backend.take(),
         )
         .with_metrics_detail(self.metrics_detail);

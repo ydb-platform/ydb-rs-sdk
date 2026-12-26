@@ -168,10 +168,10 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
 
     /// Give the call an application-chosen name for the named query metric
     /// rows: in addition to the common `ydb_query_*` series the operation is
-    /// recorded into `ydb_query_named_operations_total{transaction_name,query_name,result}`,
-    /// `ydb_query_named_operation_duration_seconds{transaction_name,query_name}`,
-    /// `ydb_query_named_errors_total{transaction_name,query_name,status_code}` (on failure), and
-    /// `ydb_query_named_result_rows` / `ydb_query_named_result_bytes{transaction_name,query_name}`
+    /// recorded into `ydb.query.named.operation.completed{transaction_name,query_name,result}`,
+    /// `ydb.query.named.operation.duration{transaction_name,query_name}`,
+    /// `ydb.query.named.operation.failed{transaction_name,query_name,status_code}` (on failure), and
+    /// `ydb.query.named.result.rows` / `ydb.query.named.result.bytes{transaction_name,query_name}`
     /// (on success). Calls outside a named transaction use `transaction_name=""`.
     ///
     /// Use a constant or a small, bounded set of generated names (for example,
@@ -426,7 +426,7 @@ fn query_labels<'a>(core: &'a ExecTarget<'_>, query_name: Option<&'a str>) -> Qu
 }
 
 /// Record one query service operation from the outcome the caller observes:
-/// the `{operation,result}` counter and the duration histogram on any outcome,
+/// the `{operation.name,query.operation,result}` counter and duration histogram on any outcome,
 /// the error status on failure, and the result sizes on success. With a query
 /// name set, the same outcome is mirrored into the named series.
 pub(crate) fn record_query_operation<T>(

@@ -98,19 +98,32 @@ pub(super) enum SessionCloseCause {
     Healthy,
     Broken,
     KeepaliveFailed,
+    SessionShutdown,
+    NodeShutdown,
+    AttachClosed,
+    BadSession,
 }
 
 impl SessionCloseCause {
     /// Storage discriminants for the atomic `state` cell in [`SessionHealth`];
     /// named so readers and writers never rely on raw numeric literals.
     const STORED_HEALTHY: u8 = Self::Healthy as u8;
+    #[cfg(test)]
     const STORED_BROKEN: u8 = Self::Broken as u8;
     const STORED_KEEPALIVE_FAILED: u8 = Self::KeepaliveFailed as u8;
+    const STORED_SESSION_SHUTDOWN: u8 = Self::SessionShutdown as u8;
+    const STORED_NODE_SHUTDOWN: u8 = Self::NodeShutdown as u8;
+    const STORED_ATTACH_CLOSED: u8 = Self::AttachClosed as u8;
+    const STORED_BAD_SESSION: u8 = Self::BadSession as u8;
 
     fn from_stored(value: u8) -> Self {
         match value {
             Self::STORED_HEALTHY => Self::Healthy,
             Self::STORED_KEEPALIVE_FAILED => Self::KeepaliveFailed,
+            Self::STORED_SESSION_SHUTDOWN => Self::SessionShutdown,
+            Self::STORED_NODE_SHUTDOWN => Self::NodeShutdown,
+            Self::STORED_ATTACH_CLOSED => Self::AttachClosed,
+            Self::STORED_BAD_SESSION => Self::BadSession,
             _ => Self::Broken,
         }
     }
@@ -120,8 +133,13 @@ impl SessionCloseCause {
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum TerminalCloseCause {
+    #[cfg(test)]
     Broken = SessionCloseCause::STORED_BROKEN,
     KeepaliveFailed = SessionCloseCause::STORED_KEEPALIVE_FAILED,
+    SessionShutdown = SessionCloseCause::STORED_SESSION_SHUTDOWN,
+    NodeShutdown = SessionCloseCause::STORED_NODE_SHUTDOWN,
+    AttachClosed = SessionCloseCause::STORED_ATTACH_CLOSED,
+    BadSession = SessionCloseCause::STORED_BAD_SESSION,
 }
 
 impl AttachedSession {
@@ -287,10 +305,12 @@ impl SessionHealth {
         SessionCloseCause::from_stored(self.state.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)]
     fn mark_broken(&self) {
         self.transition_from_healthy(TerminalCloseCause::Broken);
     }
 
+    #[cfg(test)]
     fn mark_keepalive_failed(&self) {
         self.transition_from_healthy(TerminalCloseCause::KeepaliveFailed);
     }
@@ -385,7 +405,7 @@ async fn listen_attach_stream(
             .map_err(YdbError::from)
             .and_then(|message| RawSessionState::try_from(message).map_err(YdbError::from))
     });
-    let reason = loop {
+    let (reason, cause) = loop {
         match events.next().await {
             Some(Ok(RawSessionState::Active)) => {}
             Some(Ok(RawSessionState::SessionShutdown)) => {
@@ -394,7 +414,10 @@ async fn listen_attach_stream(
                     hint = ?RawSessionState::SessionShutdown,
                     "query session attach listener received a shutdown hint"
                 );
-                break SessionPoolAttachStreamCloseReason::SessionShutdown;
+                break (
+                    SessionPoolAttachStreamCloseReason::SessionShutdown,
+                    TerminalCloseCause::SessionShutdown,
+                );
             }
             Some(Ok(RawSessionState::NodeShutdown)) => {
                 warn!(
@@ -402,7 +425,10 @@ async fn listen_attach_stream(
                     hint = ?RawSessionState::NodeShutdown,
                     "query session attach listener received a shutdown hint"
                 );
-                break SessionPoolAttachStreamCloseReason::NodeShutdown;
+                break (
+                    SessionPoolAttachStreamCloseReason::NodeShutdown,
+                    TerminalCloseCause::NodeShutdown,
+                );
             }
             Some(Err(err)) => {
                 warn!(
@@ -410,37 +436,80 @@ async fn listen_attach_stream(
                     error = %err,
                     "query session attach listener failed"
                 );
-                break SessionPoolAttachStreamCloseReason::Error;
+                break match &err {
+                    YdbError::YdbStatusError(status) => {
+                        if matches!(
+                            StatusCode::try_from(status.operation_status),
+                            Ok(StatusCode::BadSession | StatusCode::SessionExpired)
+                        ) {
+                            (
+                                SessionPoolAttachStreamCloseReason::StreamClosed,
+                                TerminalCloseCause::BadSession,
+                            )
+                        } else {
+                            // A server status does not prove a transport failure or identify
+                            // the session itself as bad; only the attach closure is factual.
+                            (
+                                SessionPoolAttachStreamCloseReason::StreamClosed,
+                                TerminalCloseCause::AttachClosed,
+                            )
+                        }
+                    }
+                    YdbError::TransportDial(_)
+                    | YdbError::Transport(_)
+                    | YdbError::TransportGRPCStatus(_)
+                    | YdbError::DeadlineExceeded => (
+                        SessionPoolAttachStreamCloseReason::Error,
+                        TerminalCloseCause::KeepaliveFailed,
+                    ),
+                    _ => (
+                        SessionPoolAttachStreamCloseReason::StreamClosed,
+                        TerminalCloseCause::AttachClosed,
+                    ),
+                };
             }
             None => {
                 warn!(
                     session_id = %identity.session_id,
                     "query session attach stream closed"
                 );
-                break SessionPoolAttachStreamCloseReason::StreamClosed;
+                break (
+                    SessionPoolAttachStreamCloseReason::StreamClosed,
+                    TerminalCloseCause::AttachClosed,
+                );
             }
         }
     };
 
-    finish_attach_stream(&health, reason, || observer.attach_stream_closed(reason));
+    finish_attach_stream_with_cause(&health, cause, || observer.attach_stream_closed(reason));
     if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
         observer.node_shutdown(&identity.node_uri);
     }
 }
 
+#[cfg(test)]
 fn finish_attach_stream(
     health: &SessionHealth,
     reason: SessionPoolAttachStreamCloseReason,
     notify: impl FnOnce(),
 ) {
-    // Preserve transport failures for the later close metric; every other terminal
-    // stream outcome makes the session generically broken. Publish terminal health
-    // before notifying observers so a concurrently returned lease cannot reuse it.
-    if reason == SessionPoolAttachStreamCloseReason::Error {
-        health.mark_keepalive_failed();
-    } else {
-        health.mark_broken();
-    }
+    let cause = match reason {
+        SessionPoolAttachStreamCloseReason::Error => TerminalCloseCause::KeepaliveFailed,
+        SessionPoolAttachStreamCloseReason::SessionShutdown => TerminalCloseCause::SessionShutdown,
+        SessionPoolAttachStreamCloseReason::NodeShutdown => TerminalCloseCause::NodeShutdown,
+        SessionPoolAttachStreamCloseReason::StreamClosed => TerminalCloseCause::AttachClosed,
+    };
+    finish_attach_stream_with_cause(health, cause, notify);
+}
+
+fn finish_attach_stream_with_cause(
+    health: &SessionHealth,
+    cause: TerminalCloseCause,
+    notify: impl FnOnce(),
+) {
+    // Publish the factual terminal cause before notifying observers so a
+    // concurrently returned lease cannot reuse the session or lose its reason.
+    health.transition_from_healthy(cause);
     notify();
 }
 
@@ -495,6 +564,29 @@ mod tests {
             SessionCloseCause::KeepaliveFailed,
             "a lease returned while the observer runs must already see terminal health"
         );
+    }
+
+    #[test]
+    fn attach_stream_terminal_reason_is_preserved_for_session_close_metrics() {
+        for (reason, expected_cause) in [
+            (
+                SessionPoolAttachStreamCloseReason::SessionShutdown,
+                "SessionShutdown",
+            ),
+            (
+                SessionPoolAttachStreamCloseReason::NodeShutdown,
+                "NodeShutdown",
+            ),
+            (
+                SessionPoolAttachStreamCloseReason::StreamClosed,
+                "AttachClosed",
+            ),
+            (SessionPoolAttachStreamCloseReason::Error, "KeepaliveFailed"),
+        ] {
+            let health = SessionHealth::new();
+            finish_attach_stream(&health, reason, || {});
+            assert_eq!(format!("{:?}", health.close_cause()), expected_cause);
+        }
     }
 
     #[test]

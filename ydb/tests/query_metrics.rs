@@ -60,8 +60,8 @@ async fn operations_recorded_with_result_and_duration() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_query_operations_total",
-                "operation",
+                "ydb_query_operation_completed",
+                "query_operation",
                 operation
             ),
             1,
@@ -70,8 +70,8 @@ async fn operations_recorded_with_result_and_duration() -> YdbResult<()> {
         assert_eq!(
             histogram_sample_count_with_label(
                 &registry,
-                "ydb_query_operation_duration_seconds",
-                "operation",
+                "ydb_query_operation_duration",
+                "query_operation",
                 operation
             ),
             1,
@@ -79,8 +79,8 @@ async fn operations_recorded_with_result_and_duration() -> YdbResult<()> {
         );
     }
     assert!(
-        histogram_sum(&registry, "ydb_query_operation_duration_seconds") > 0.0,
-        "ydb_query_operation_duration_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_query_operation_duration") > 0.0,
+        "ydb_query_operation_duration sum must be positive"
     );
 
     // Result sizes: every row-carrying operation except execute_script (it
@@ -92,8 +92,8 @@ async fn operations_recorded_with_result_and_duration() -> YdbResult<()> {
         assert_eq!(
             histogram_sample_count_with_label(
                 &registry,
-                "ydb_query_result_rows",
-                "operation",
+                "ydb_query_operation_result_rows",
+                "query_operation",
                 operation
             ),
             1,
@@ -101,12 +101,12 @@ async fn operations_recorded_with_result_and_duration() -> YdbResult<()> {
         );
     }
     assert!(
-        histogram_sum(&registry, "ydb_query_result_rows") > 0.0,
-        "ydb_query_result_rows sum must be positive"
+        histogram_sum(&registry, "ydb_query_operation_result_rows") > 0.0,
+        "ydb_query_operation_result_rows sum must be positive"
     );
     assert!(
-        histogram_sum(&registry, "ydb_query_result_bytes") > 0.0,
-        "ydb_query_result_bytes sum must be positive"
+        histogram_sum(&registry, "ydb_query_operation_result_bytes") > 0.0,
+        "ydb_query_operation_result_bytes sum must be positive"
     );
 
     Ok(())
@@ -159,8 +159,8 @@ async fn failed_query_row_records_error_and_status_code() -> YdbResult<()> {
     assert!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query_row",
         ) >= 1,
         "failed query_row attempts must be counted"
@@ -168,23 +168,23 @@ async fn failed_query_row_records_error_and_status_code() -> YdbResult<()> {
     assert!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
-            "operation",
+            "ydb_query_operation_failed",
+            "query_operation",
             "query_row"
         ) >= 1,
-        "failed query_row attempts must count ydb_query_errors_total"
+        "failed query_row attempts must count ydb_query_operation_failed"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             "status_code",
             "ABORTED"
         ),
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
-            "operation",
+            "ydb_query_operation_failed",
+            "query_operation",
             "query_row"
         ),
         "every failed query_row attempt must record the ABORTED status code"
@@ -225,12 +225,15 @@ async fn named_tx_with_client(
 }
 
 fn assert_no_unnamed_sizes(registry: &prometheus::Registry, operation: &str) {
-    for name in ["ydb_query_result_rows", "ydb_query_result_bytes"] {
+    for name in [
+        "ydb_query_operation_result_rows",
+        "ydb_query_operation_result_bytes",
+    ] {
         assert_eq!(
             histogram_sample_count_with_labels(
                 registry,
                 name,
-                &[("transaction_name", ""), ("operation", operation)],
+                &[("transaction_name", ""), ("query_operation", operation)],
             ),
             0,
             "named sizes must not duplicate into unnamed {name}"
@@ -250,7 +253,7 @@ async fn transactions_record_commit_and_rollback_outcomes() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             "result",
             "commit"
         ),
@@ -262,7 +265,7 @@ async fn transactions_record_commit_and_rollback_outcomes() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             "result",
             "rollback"
         ),
@@ -271,18 +274,18 @@ async fn transactions_record_commit_and_rollback_outcomes() -> YdbResult<()> {
     );
 
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_transaction_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_client_retry_duration"),
         2,
         "each retry_tx outcome must record a transaction duration"
     );
     assert!(
-        histogram_sum(&registry, "ydb_query_transaction_duration_seconds") > 0.0,
-        "ydb_query_transaction_duration_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_client_retry_duration") > 0.0,
+        "ydb_client_retry_duration sum must be positive"
     );
 
     for name in [
-        "ydb_query_transactions_total",
-        "ydb_query_transaction_duration_seconds",
+        "ydb_query_transaction_completed",
+        "ydb_client_retry_duration",
     ] {
         assert!(
             metric_series_present(&registry, name, "transaction_name", ""),
@@ -308,7 +311,7 @@ async fn named_transaction_records_commit_rollback_and_duration() -> YdbResult<(
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_transactions_total",
+                "ydb_query_transaction_completed",
                 &[("result", result), ("transaction_name", "transfer")],
             ),
             1,
@@ -318,19 +321,19 @@ async fn named_transaction_records_commit_rollback_and_duration() -> YdbResult<(
     assert_eq!(
         histogram_sample_count_with_labels(
             &registry,
-            "ydb_query_transaction_duration_seconds",
+            "ydb_client_retry_duration",
             &[("transaction_name", "transfer")],
         ),
         2,
         "each named transaction must record one duration"
     );
     assert_eq!(
-        counter_value(&registry, "ydb_query_transactions_total"),
+        counter_value(&registry, "ydb_query_transaction_completed"),
         2,
         "named emission must not duplicate unnamed terminal records"
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_transaction_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_client_retry_duration"),
         2,
         "named emission must not duplicate unnamed duration records"
     );
@@ -391,7 +394,7 @@ async fn named_query_records_common_and_named_series() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_query_named_operations_total",
+                "ydb_query_named_operation_completed",
                 "query_name",
                 name
             ),
@@ -401,7 +404,7 @@ async fn named_query_records_common_and_named_series() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_query_named_operations_total",
+                "ydb_query_named_operation_completed",
                 "result",
                 "ok"
             ),
@@ -412,7 +415,7 @@ async fn named_query_records_common_and_named_series() -> YdbResult<()> {
     assert_eq!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_query_named_operation_duration_seconds",
+            "ydb_query_named_operation_duration",
             "query_name",
             "named_get"
         ),
@@ -420,8 +423,8 @@ async fn named_query_records_common_and_named_series() -> YdbResult<()> {
         "one named_get duration must be recorded"
     );
     assert!(
-        histogram_sum(&registry, "ydb_query_named_operation_duration_seconds") > 0.0,
-        "ydb_query_named_operation_duration_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_query_named_operation_duration") > 0.0,
+        "ydb_query_named_operation_duration sum must be positive"
     );
     // Result sizes land in the named histograms (execute_script returns a
     // handle, so named_script has no sizes — the other four do).
@@ -475,10 +478,10 @@ async fn transaction_name_propagates_to_nested_named_and_unnamed_queries() -> Yd
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_operations_total",
+                "ydb_query_operation_completed",
                 &[
                     ("transaction_name", "transfer"),
-                    ("operation", operation),
+                    ("query_operation", operation),
                     ("result", "ok"),
                 ],
             ),
@@ -489,7 +492,7 @@ async fn transaction_name_propagates_to_nested_named_and_unnamed_queries() -> Yd
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             &[
                 ("transaction_name", "transfer"),
                 ("query_name", "debit_account"),
@@ -501,7 +504,7 @@ async fn transaction_name_propagates_to_nested_named_and_unnamed_queries() -> Yd
     assert_eq!(
         histogram_sample_count_with_labels(
             &registry,
-            "ydb_query_named_operation_duration_seconds",
+            "ydb_query_named_operation_duration",
             &[
                 ("transaction_name", "transfer"),
                 ("query_name", "debit_account")
@@ -528,7 +531,7 @@ async fn transaction_name_propagates_to_nested_named_and_unnamed_queries() -> Yd
     }
     assert_no_unnamed_sizes(&registry, "query_row");
     assert_eq!(
-        counter_value(&registry, "ydb_query_operations_total"),
+        counter_value(&registry, "ydb_query_operation_completed"),
         2,
         "transaction labels must not duplicate common operations"
     );
@@ -550,15 +553,15 @@ async fn unnamed_query_writes_only_common_series() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query_row"
         ),
         1,
         "the common series must record the unnamed call"
     );
     assert!(
-        !metric_present(&registry, "ydb_query_named_operations_total"),
+        !metric_present(&registry, "ydb_query_named_operation_completed"),
         "unnamed calls must not create named series"
     );
 
@@ -585,7 +588,7 @@ async fn failed_named_query_records_named_error_series() -> YdbResult<()> {
     assert!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             "query_name",
             "named_failing"
         ) >= 1,
@@ -594,22 +597,22 @@ async fn failed_named_query_records_named_error_series() -> YdbResult<()> {
     assert!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             "query_name",
             "named_failing"
         ) >= 1,
-        "failed named attempts must count ydb_query_named_errors_total"
+        "failed named attempts must count ydb_query_named_operation_failed"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             "status_code",
             "ABORTED"
         ),
         counter_value_with_label(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             "query_name",
             "named_failing"
         ),
@@ -638,7 +641,7 @@ async fn static_and_owned_query_names_share_series() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             "query_name",
             "shared_named"
         ),
@@ -648,8 +651,8 @@ async fn static_and_owned_query_names_share_series() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query_row"
         ),
         2
@@ -674,7 +677,7 @@ async fn invalid_query_name_does_not_interrupt_query() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             "query_name",
             "__invalid__"
         ),
@@ -683,8 +686,8 @@ async fn invalid_query_name_does_not_interrupt_query() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query_row"
         ),
         1
@@ -711,12 +714,17 @@ async fn aborted_transaction_without_new_attempt_records_no_retry() -> YdbResult
     );
 
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_transactions_total", "result", "error"),
+        counter_value_with_label(
+            &registry,
+            "ydb_query_transaction_completed",
+            "result",
+            "error"
+        ),
         1,
         "the failed retry_tx must be counted as an error outcome"
     );
     assert_eq!(
-        counter_value(&registry, "ydb_query_transaction_retries_total"),
+        counter_value(&registry, "ydb_query_transaction_retry_started"),
         0,
         "a retryable error without a following attempt must not count as a retry"
     );
@@ -783,7 +791,7 @@ async fn transaction_retries_are_recorded_when_next_attempts_start() -> YdbResul
         assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_query_transaction_retries_total",
+                "ydb_query_transaction_retry_started",
                 "status_code",
                 "ABORTED"
             ),
@@ -793,7 +801,7 @@ async fn transaction_retries_are_recorded_when_next_attempts_start() -> YdbResul
         assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_query_transactions_total",
+                "ydb_query_transaction_completed",
                 "result",
                 "commit"
             ),
@@ -823,14 +831,14 @@ async fn named_transaction_records_actual_retries_with_status() -> YdbResult<()>
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transaction_retries_total",
+            "ydb_query_transaction_retry_started",
             &[("status_code", "ABORTED"), ("transaction_name", "transfer")],
         ),
         3,
         "each actually started named retry must be counted exactly once"
     );
     assert_eq!(
-        counter_value(&registry, "ydb_query_transaction_retries_total"),
+        counter_value(&registry, "ydb_query_transaction_retry_started"),
         3,
         "named retries must not be duplicated in an unnamed series"
     );
@@ -860,7 +868,7 @@ async fn business_error_after_successful_rollback_records_rollback() -> YdbResul
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             "result",
             "rollback"
         ),
@@ -868,11 +876,16 @@ async fn business_error_after_successful_rollback_records_rollback() -> YdbResul
         "a business error followed by successful rollback is a rollback outcome"
     );
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_transactions_total", "result", "error"),
+        counter_value_with_label(
+            &registry,
+            "ydb_query_transaction_completed",
+            "result",
+            "error"
+        ),
         0
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_transaction_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_client_retry_duration"),
         1
     );
 
@@ -924,14 +937,19 @@ async fn business_error_after_failed_rollback_records_error() -> YdbResult<()> {
 
     assert!(matches!(result, Err(ydb::YdbOrCustomerError::Customer(_))));
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_transactions_total", "result", "error"),
+        counter_value_with_label(
+            &registry,
+            "ydb_query_transaction_completed",
+            "result",
+            "error"
+        ),
         1,
         "rollback infrastructure failure must remain an error outcome"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             "result",
             "rollback"
         ),
@@ -954,8 +972,8 @@ async fn streamed_query_records_only_terminal_outcome_once() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query"
         ),
         0,
@@ -965,14 +983,14 @@ async fn streamed_query_records_only_terminal_outcome_once() -> YdbResult<()> {
     stream.close().await?;
 
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_operations_total", "result", "ok"),
+        counter_value_with_label(&registry, "ydb_query_operation_completed", "result", "ok"),
         1
     );
     assert_eq!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_query_operation_duration_seconds",
-            "operation",
+            "ydb_query_operation_duration",
+            "query_operation",
             "query"
         ),
         1
@@ -986,21 +1004,26 @@ async fn streamed_query_records_only_terminal_outcome_once() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query"
         ),
         2,
         "close and drop must each produce exactly one terminal observation"
     );
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_operations_total", "result", "error"),
+        counter_value_with_label(
+            &registry,
+            "ydb_query_operation_completed",
+            "result",
+            "error"
+        ),
         1
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             "status_code",
             "CANCELLED"
         ),
@@ -1009,7 +1032,7 @@ async fn streamed_query_records_only_terminal_outcome_once() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             "query_name",
             "dropped_stream"
         ),
@@ -1018,18 +1041,18 @@ async fn streamed_query_records_only_terminal_outcome_once() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             "status_code",
             "CANCELLED"
         ),
         1
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_operation_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_query_operation_duration"),
         2
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_result_rows"),
+        histogram_sample_count(&registry, "ydb_query_operation_result_rows"),
         2,
         "success and drop must each record their accumulated sizes once"
     );
@@ -1054,8 +1077,8 @@ async fn streamed_query_read_error_records_terminal_error_once() -> YdbResult<()
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query"
         ),
         0
@@ -1070,8 +1093,8 @@ async fn streamed_query_read_error_records_terminal_error_once() -> YdbResult<()
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "query"
         ),
         1,
@@ -1080,7 +1103,7 @@ async fn streamed_query_read_error_records_terminal_error_once() -> YdbResult<()
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             "status_code",
             "ABORTED"
         ),
@@ -1089,7 +1112,7 @@ async fn streamed_query_read_error_records_terminal_error_once() -> YdbResult<()
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             "query_name",
             "failed_stream"
         ),
@@ -1098,18 +1121,18 @@ async fn streamed_query_read_error_records_terminal_error_once() -> YdbResult<()
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             "status_code",
             "ABORTED"
         ),
         1
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_operation_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_query_operation_duration"),
         1
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_query_result_rows"),
+        histogram_sample_count(&registry, "ydb_query_operation_result_rows"),
         1
     );
 
@@ -1139,7 +1162,7 @@ async fn named_transaction_records_business_error_rollback() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("result", "rollback"), ("transaction_name", "transfer")],
         ),
         1
@@ -1147,7 +1170,7 @@ async fn named_transaction_records_business_error_rollback() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("result", "error"), ("transaction_name", "transfer")],
         ),
         0
@@ -1155,7 +1178,7 @@ async fn named_transaction_records_business_error_rollback() -> YdbResult<()> {
     assert_eq!(
         histogram_sample_count_with_labels(
             &registry,
-            "ydb_query_transaction_duration_seconds",
+            "ydb_client_retry_duration",
             &[("transaction_name", "transfer")],
         ),
         1
@@ -1180,7 +1203,7 @@ async fn named_transaction_records_infrastructure_error_without_retry() -> YdbRe
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("result", "error"), ("transaction_name", "transfer")],
         ),
         1
@@ -1188,7 +1211,7 @@ async fn named_transaction_records_infrastructure_error_without_retry() -> YdbRe
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transaction_retries_total",
+            "ydb_query_transaction_retry_started",
             &[("status_code", "ABORTED"), ("transaction_name", "transfer")],
         ),
         0,
@@ -1197,10 +1220,10 @@ async fn named_transaction_records_infrastructure_error_without_retry() -> YdbRe
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             &[
                 ("transaction_name", "transfer"),
-                ("operation", "exec"),
+                ("query_operation", "exec"),
                 ("status_code", "ABORTED"),
             ],
         ),
@@ -1233,7 +1256,7 @@ async fn malformed_transaction_name_uses_invalid_bucket_without_interrupting() -
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("result", "commit"), ("transaction_name", "__invalid__")],
         ),
         1
@@ -1241,10 +1264,10 @@ async fn malformed_transaction_name_uses_invalid_bucket_without_interrupting() -
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_operations_total",
+            "ydb_query_operation_completed",
             &[
                 ("transaction_name", "__invalid__"),
-                ("operation", "exec"),
+                ("query_operation", "exec"),
                 ("result", "ok"),
             ],
         ),
@@ -1253,7 +1276,7 @@ async fn malformed_transaction_name_uses_invalid_bucket_without_interrupting() -
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             &[
                 ("transaction_name", "__invalid__"),
                 ("query_name", "__invalid__"),
@@ -1265,7 +1288,7 @@ async fn malformed_transaction_name_uses_invalid_bucket_without_interrupting() -
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("transaction_name", "Invalid-Transaction")],
         ),
         0,
@@ -1317,10 +1340,10 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_operations_total",
+                "ydb_query_operation_completed",
                 &[
                     ("transaction_name", "transfer"),
-                    ("operation", "query"),
+                    ("query_operation", "query"),
                     ("result", result),
                 ],
             ),
@@ -1330,7 +1353,7 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_named_operations_total",
+                "ydb_query_named_operation_completed",
                 &[
                     ("transaction_name", "transfer"),
                     ("query_name", "stream_step"),
@@ -1344,7 +1367,7 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             &[
                 ("transaction_name", "transfer"),
                 ("query_name", "stream_step"),
@@ -1354,22 +1377,25 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
         1
     );
     for name in [
-        "ydb_query_operation_duration_seconds",
-        "ydb_query_result_rows",
-        "ydb_query_result_bytes",
+        "ydb_query_operation_duration",
+        "ydb_query_operation_result_rows",
+        "ydb_query_operation_result_bytes",
     ] {
         assert_eq!(
             histogram_sample_count_with_labels(
                 &registry,
                 name,
-                &[("transaction_name", "transfer"), ("operation", "query")],
+                &[
+                    ("transaction_name", "transfer"),
+                    ("query_operation", "query")
+                ],
             ),
             2,
             "close and drop must each record one {name} observation"
         );
     }
     for name in [
-        "ydb_query_named_operation_duration_seconds",
+        "ydb_query_named_operation_duration",
         "ydb_query_named_result_rows",
         "ydb_query_named_result_bytes",
     ] {
@@ -1390,7 +1416,7 @@ async fn transaction_name_propagates_to_stream_close_and_drop_exactly_once() -> 
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_transactions_total",
+                "ydb_query_transaction_completed",
                 &[("result", result), ("transaction_name", "transfer")],
             ),
             1
@@ -1428,10 +1454,10 @@ async fn transaction_name_reaches_failed_stream_start_in_transaction() -> YdbRes
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_operations_total",
+            "ydb_query_operation_completed",
             &[
                 ("transaction_name", "transfer"),
-                ("operation", "query"),
+                ("query_operation", "query"),
                 ("result", "error"),
             ],
         ),
@@ -1440,10 +1466,10 @@ async fn transaction_name_reaches_failed_stream_start_in_transaction() -> YdbRes
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             &[
                 ("transaction_name", "transfer"),
-                ("operation", "query"),
+                ("query_operation", "query"),
                 ("status_code", "ABORTED"),
             ],
         ),
@@ -1452,7 +1478,7 @@ async fn transaction_name_reaches_failed_stream_start_in_transaction() -> YdbRes
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_transactions_total",
+            "ydb_query_transaction_completed",
             &[("transaction_name", "transfer"), ("result", "error")],
         ),
         1
@@ -1501,17 +1527,17 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
     drop(stream);
 
     let families = [
-        "ydb_query_operations_total",
-        "ydb_query_operation_duration_seconds",
-        "ydb_query_result_rows",
-        "ydb_query_result_bytes",
-        "ydb_query_transactions_total",
-        "ydb_query_transaction_duration_seconds",
-        "ydb_query_errors_total",
-        "ydb_query_transaction_retries_total",
-        "ydb_query_named_operations_total",
-        "ydb_query_named_operation_duration_seconds",
-        "ydb_query_named_errors_total",
+        "ydb_query_operation_completed",
+        "ydb_query_operation_duration",
+        "ydb_query_operation_result_rows",
+        "ydb_query_operation_result_bytes",
+        "ydb_query_transaction_completed",
+        "ydb_client_retry_duration",
+        "ydb_query_operation_failed",
+        "ydb_query_transaction_retry_started",
+        "ydb_query_named_operation_completed",
+        "ydb_query_named_operation_duration",
+        "ydb_query_named_operation_failed",
         "ydb_query_named_result_rows",
         "ydb_query_named_result_bytes",
     ];
@@ -1542,7 +1568,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_transaction_retries_total",
+                "ydb_query_transaction_retry_started",
                 &[
                     ("status_code", "ABORTED"),
                     ("transaction_name", transaction_name),
@@ -1554,9 +1580,9 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_errors_total",
+                "ydb_query_operation_failed",
                 &[
-                    ("operation", "exec"),
+                    ("query_operation", "exec"),
                     ("status_code", "ABORTED"),
                     ("transaction_name", transaction_name),
                 ],
@@ -1567,7 +1593,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_transactions_total",
+                "ydb_query_transaction_completed",
                 &[("result", "commit"), ("transaction_name", transaction_name)],
             ),
             1,
@@ -1578,7 +1604,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
         assert_eq!(
             counter_value_with_labels(
                 &registry,
-                "ydb_query_named_operations_total",
+                "ydb_query_named_operation_completed",
                 &[
                     ("transaction_name", "transfer"),
                     ("query_name", "debit_account"),
@@ -1592,7 +1618,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_named_errors_total",
+            "ydb_query_named_operation_failed",
             &[
                 ("transaction_name", "transfer"),
                 ("query_name", "debit_account"),
@@ -1604,7 +1630,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
     assert_eq!(
         histogram_sample_count_with_labels(
             &registry,
-            "ydb_query_named_operation_duration_seconds",
+            "ydb_query_named_operation_duration",
             &[
                 ("transaction_name", "transfer"),
                 ("query_name", "debit_account"),
@@ -1632,7 +1658,7 @@ async fn named_and_unnamed_rows_coexist_in_one_registry() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_query_named_operations_total",
+            "ydb_query_named_operation_completed",
             &[("transaction_name", ""), ("query_name", "outside_tx")],
         ),
         1,

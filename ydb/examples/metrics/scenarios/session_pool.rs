@@ -4,21 +4,24 @@
 //! A dedicated short-lived driver is built with `Client::with_session_pool`
 //! (the shared driver keeps its default pool so other scenarios stay
 //! unaffected). Ten streaming queries first hold five session leases while five
-//! callers wait, making `active` and `pending_requests` observable. Ten
-//! concurrent `query_row` calls then exercise the one-shot acquire path before
-//! the populated pool remains idle for several scrapes:
-//! - `ydb_session_pool_sessions{state="idle"|"active"|"creating"}` gauges,
-//!   `ydb_session_pool_size_limit`, `ydb_session_pool_pending_requests`;
-//! - `ydb_session_pool_acquire_total{result}` +
-//!   `ydb_session_pool_acquire_seconds{result}`;
-//! - `ydb_session_pool_sessions_created_total`, the session-create duration
-//!   histogram, `ydb_session_pool_session_use_seconds`;
-//! - pool closes distinguish `idle_ttl`, `usage_limit`, `max_age`, `pool_full`,
-//!   `bad_session`, `shutdown`, and `keepalive_failed`;
+//! callers wait, making `used` and pending acquires observable. Ten concurrent
+//! `query_row` calls then exercise the one-shot acquire path before the
+//! populated pool remains idle for several scrapes:
+//! - `ydb_query_session_count{ydb_query_session_state="idle"|"used"}`,
+//!   `ydb_query_session_creating`, `ydb_query_session_max`, and
+//!   `ydb_query_session_acquire_pending`;
+//! - `ydb_query_session_acquire_completed{result}` +
+//!   `ydb_query_session_acquire_duration{result}`;
+//! - `ydb_query_session_created`, `ydb_query_session_create_time`, and
+//!   `ydb_query_session_use_duration`;
+//! - canonical closes use `pool_idle_timeout`, `bad_session`,
+//!   `pool_graceful_shutdown`, `transport_error`, `session_shutdown`,
+//!   `node_shutdown`, or `attach_closed`; disjoint local retirements use
+//!   `ydb_query_session_retired{reason="usage_limit"|"max_age"|"pool_full"}`;
 //! - attach listener termination is reported by
-//!   `ydb_session_pool_attach_stream_closed_total{reason}`;
+//!   `ydb_query_session_attach_stream_closed{reason}`;
 //! - dropping the burst driver at the end of the tick emits
-//!   `ydb_session_pool_sessions_closed_total{reason="shutdown"}` and subtracts
+//!   `ydb_query_session_closed{reason="pool_graceful_shutdown"}` and subtracts
 //!   this pool's contribution from the shared gauges.
 
 use std::sync::Arc;
@@ -69,13 +72,13 @@ async fn burst(connection_string: &str, cancel: &CancellationToken) -> YdbResult
     // Leave the populated pool idle long enough for several scrapes.
     sleep_observable(cancel, OBSERVATION_WINDOW).await;
 
-    // Dropping the driver shuts its pool down (reason="shutdown").
+    // Dropping the driver shuts its pool down (reason="pool_graceful_shutdown").
     drop(client);
     Ok(())
 }
 
 /// Hold five drained-but-open streams while five more callers wait for a lease.
-/// This makes `active=5` and `pending_requests=5` visible to Prometheus instead
+/// This makes `used=5` and five pending acquires visible to Prometheus instead
 /// of completing the whole burst between two scrapes.
 async fn hold_leases_for_scrape(client: &Arc<Client>, cancel: &CancellationToken) -> YdbResult<()> {
     let (ready_tx, mut ready_rx) = mpsc::unbounded_channel();

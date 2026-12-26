@@ -43,17 +43,17 @@ async fn client_creation_increments_counter_metric() -> YdbResult<()> {
     let client = make_client(&server, recorder).await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_new_client_counter"),
+        counter_value(&registry, "ydb_client_driver_created"),
         1,
-        "ClientBuilder::build must increment ydb_new_client_counter by exactly 1"
+        "ClientBuilder::build must increment ydb_client_driver_created by exactly 1"
     );
 
     // The other four creation counters each fire on the matching accessor.
     for (accessor, metric) in [
-        ("table", "ydb_new_table_client_counter"),
-        ("query", "ydb_new_query_client_counter"),
-        ("scheme", "ydb_new_scheme_client_counter"),
-        ("topic", "ydb_new_topic_client_counter"),
+        ("table", "ydb_client_table_created"),
+        ("query", "ydb_client_query_created"),
+        ("scheme", "ydb_client_scheme_created"),
+        ("topic", "ydb_client_topic_created"),
     ] {
         let before = counter_value(&registry, metric);
         match accessor {
@@ -100,7 +100,7 @@ async fn query_client_creation_with_driver_name_label() -> YdbResult<()> {
 
     let _qc = client.query_client();
 
-    let driver_name = counter_label_value(&registry, "ydb_new_query_client_counter", "driver_name");
+    let driver_name = counter_label_value(&registry, "ydb_client_query_created", "driver_name");
     assert_eq!(
         driver_name.as_deref(),
         Some("custom"),
@@ -123,11 +123,11 @@ async fn custom_metrics_labels_attached() -> YdbResult<()> {
             .await?;
 
     for (key, expected) in [("driver_name", "main"), ("env", "prod"), ("app", "billing")] {
-        let value = counter_label_value(&registry, "ydb_new_client_counter", key);
+        let value = counter_label_value(&registry, "ydb_client_driver_created", key);
         assert_eq!(
             value.as_deref(),
             Some(expected),
-            "ydb_new_client_counter must carry {key}={expected} alongside SDK labels"
+            "ydb_client_driver_created must carry {key}={expected} alongside SDK labels"
         );
     }
 
@@ -154,11 +154,11 @@ async fn driver_name_with_custom_labels() -> YdbResult<()> {
     .await?;
 
     for (key, expected) in [("driver_name", "custom"), ("env", "prod")] {
-        let value = counter_label_value(&registry, "ydb_new_client_counter", key);
+        let value = counter_label_value(&registry, "ydb_client_driver_created", key);
         assert_eq!(
             value.as_deref(),
             Some(expected),
-            "ydb_new_client_counter must carry {key}={expected}"
+            "ydb_client_driver_created must carry {key}={expected}"
         );
     }
 
@@ -171,6 +171,7 @@ async fn reserved_metrics_label_keys_rejected_without_registrations() {
     let mut failures = Vec::new();
     for key in [
         "driver_name",
+        "database",
         "endpoint",
         "service",
         "method",
@@ -179,10 +180,13 @@ async fn reserved_metrics_label_keys_rejected_without_registrations() {
         "state",
         "result",
         "reason",
-        "operation",
+        "operation.name",
+        "query.operation",
         "status_code",
         "query_name",
         "transaction_name",
+        "ydb.query.session.pool.name",
+        "ydb.query.session.state",
     ] {
         let (registry, recorder) = test_recorder();
         let result = ClientBuilder::new_from_connection_string(
@@ -269,13 +273,13 @@ async fn query_row_increments_counter_metric() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = counter_value(&registry, "ydb_client_query_row_counter");
+    let before = counter_value(&registry, "ydb_client_query_row_calls");
 
     let mut qc = client.query_client();
     let _row = QueryExecutor::query_row(&mut qc, "SELECT 42 AS val").await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_query_row_counter") - before,
+        counter_value(&registry, "ydb_client_query_row_calls") - before,
         1,
         "query_row() must increment the query_row counter by exactly 1"
     );
@@ -283,7 +287,7 @@ async fn query_row_increments_counter_metric() -> YdbResult<()> {
     let _row2 = qc.query_row("SELECT 42 AS val").await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_query_row_counter") - before,
+        counter_value(&registry, "ydb_client_query_row_calls") - before,
         2,
         "second query_row() call must increment the counter again by exactly 1"
     );
@@ -299,19 +303,32 @@ async fn one_shot_query_row_records_time_histogram() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = histogram_sample_count(&registry, "ydb_row_query_time_histogram");
+    let before = histogram_sample_count(&registry, "ydb_client_retry_duration");
 
     let mut qc = client.query_client();
     let _row = QueryExecutor::query_row(&mut qc, "SELECT 42 AS val").await?;
 
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_row_query_time_histogram") - before,
+        histogram_sample_count(&registry, "ydb_client_retry_duration") - before,
         1,
-        "query_row() must record one ydb_row_query_time_histogram sample"
+        "query_row() must record one ydb_client_retry_duration sample"
     );
     assert!(
-        histogram_sum(&registry, "ydb_row_query_time_histogram") > 0.0,
-        "ydb_row_query_time_histogram sum must be positive"
+        histogram_sum(&registry, "ydb_client_retry_duration") > 0.0,
+        "ydb_client_retry_duration sum must be positive"
+    );
+    assert_eq!(
+        histogram_sample_count_with_labels(
+            &registry,
+            "ydb_client_retry_duration",
+            &[
+                ("database", DATABASE),
+                ("endpoint", endpoint_authority(&server)),
+                ("operation_name", "ExecuteQuery"),
+            ],
+        ),
+        1,
+        "non-transaction retry duration must carry the canonical target attributes"
     );
 
     Ok(())
@@ -325,7 +342,7 @@ async fn transaction_exec_increments_counter_metric() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = counter_value(&registry, "ydb_client_transaction_exec_counter");
+    let before = counter_value(&registry, "ydb_client_transaction_exec_calls");
 
     client
         .query_client()
@@ -336,7 +353,7 @@ async fn transaction_exec_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_exec_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_exec_calls") - before,
         1,
         "transaction exec must increment the exec counter by exactly 1"
     );
@@ -350,7 +367,7 @@ async fn transaction_exec_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_exec_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_exec_calls") - before,
         2,
         "second transaction exec call must increment the counter again by exactly 1"
     );
@@ -366,7 +383,7 @@ async fn transaction_commit_increments_counter_metric() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = counter_value(&registry, "ydb_client_transaction_commit_counter");
+    let before = counter_value(&registry, "ydb_client_transaction_commit_calls");
 
     client
         .query_client()
@@ -377,7 +394,7 @@ async fn transaction_commit_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_commit_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_commit_calls") - before,
         1,
         "first retry_tx must trigger commit and increment the commit counter by exactly 1"
     );
@@ -391,7 +408,7 @@ async fn transaction_commit_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_commit_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_commit_calls") - before,
         2,
         "second retry_tx must trigger commit and increment the commit counter again by exactly 1"
     );
@@ -407,7 +424,7 @@ async fn transaction_rollback_increments_counter_metric() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = counter_value(&registry, "ydb_client_transaction_rollback_counter");
+    let before = counter_value(&registry, "ydb_client_transaction_rollback_calls");
 
     client
         .query_client()
@@ -419,7 +436,7 @@ async fn transaction_rollback_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_rollback_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_rollback_calls") - before,
         1,
         "explicit rollback must increment the rollback counter by exactly 1"
     );
@@ -434,7 +451,7 @@ async fn transaction_rollback_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_rollback_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_rollback_calls") - before,
         2,
         "second explicit rollback must increment the counter again by exactly 1"
     );
@@ -450,7 +467,7 @@ async fn transaction_query_row_increments_counter_metric() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = counter_value(&registry, "ydb_client_transaction_query_row_counter");
+    let before = counter_value(&registry, "ydb_client_transaction_query_row_calls");
 
     client
         .query_client()
@@ -461,7 +478,7 @@ async fn transaction_query_row_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_query_row_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_query_row_calls") - before,
         1,
         "transaction query_row must increment the transaction_query_row counter by exactly 1"
     );
@@ -475,7 +492,7 @@ async fn transaction_query_row_increments_counter_metric() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        counter_value(&registry, "ydb_client_transaction_query_row_counter") - before,
+        counter_value(&registry, "ydb_client_transaction_query_row_calls") - before,
         2,
         "second transaction query_row call must increment the counter again by exactly 1"
     );
@@ -491,7 +508,7 @@ async fn transaction_query_row_records_time_histogram() -> YdbResult<()> {
     let (server, _reply_tx) = MockServer::start(handler).await;
     let client = make_client(&server, recorder).await?;
 
-    let before = histogram_sample_count(&registry, "ydb_transaction_row_query_time_histogram");
+    let before = histogram_sample_count(&registry, "ydb_client_operation_duration");
 
     client
         .query_client()
@@ -502,13 +519,26 @@ async fn transaction_query_row_records_time_histogram() -> YdbResult<()> {
         .await?;
 
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_transaction_row_query_time_histogram") - before,
+        histogram_sample_count(&registry, "ydb_client_operation_duration") - before,
         1,
-        "transaction query_row must record one ydb_transaction_row_query_time_histogram sample"
+        "transaction query_row must record one ydb_client_operation_duration sample"
     );
     assert!(
-        histogram_sum(&registry, "ydb_transaction_row_query_time_histogram") > 0.0,
-        "ydb_transaction_row_query_time_histogram sum must be positive"
+        histogram_sum(&registry, "ydb_client_operation_duration") > 0.0,
+        "ydb_client_operation_duration sum must be positive"
+    );
+    assert_eq!(
+        histogram_sample_count_with_labels(
+            &registry,
+            "ydb_client_operation_duration",
+            &[
+                ("database", DATABASE),
+                ("endpoint", endpoint_authority(&server)),
+                ("operation_name", "ExecuteQuery"),
+            ],
+        ),
+        1,
+        "interactive query duration must carry the canonical target attributes"
     );
 
     Ok(())

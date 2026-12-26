@@ -154,22 +154,22 @@ async fn explain_sends_explain_mode_and_returns_plan_and_ast() {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_operations_total",
-            "operation",
+            "ydb_query_operation_completed",
+            "query_operation",
             "explain"
         ),
         1
     );
     assert_eq!(
-        counter_value_with_label(&registry, "ydb_query_operations_total", "result", "ok"),
+        counter_value_with_label(&registry, "ydb_query_operation_completed", "result", "ok"),
         1
     );
-    assert_eq!(counter_value(&registry, "ydb_query_errors_total"), 0);
+    assert_eq!(counter_value(&registry, "ydb_query_operation_failed"), 0);
     assert_eq!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_query_operation_duration_seconds",
-            "operation",
+            "ydb_query_operation_duration",
+            "query_operation",
             "explain"
         ),
         1
@@ -198,7 +198,7 @@ async fn explain_without_stats_is_an_error() {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             "status_code",
             "CLIENT_ERROR"
         ),
@@ -207,8 +207,8 @@ async fn explain_without_stats_is_an_error() {
     assert_eq!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_query_operation_duration_seconds",
-            "operation",
+            "ydb_query_operation_duration",
+            "query_operation",
             "explain"
         ),
         1
@@ -233,7 +233,7 @@ async fn non_success_status_is_propagated() {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_query_errors_total",
+            "ydb_query_operation_failed",
             "status_code",
             "BAD_REQUEST"
         ),
@@ -242,8 +242,8 @@ async fn non_success_status_is_propagated() {
     assert_eq!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_query_operation_duration_seconds",
-            "operation",
+            "ydb_query_operation_duration",
+            "query_operation",
             "explain"
         ),
         1

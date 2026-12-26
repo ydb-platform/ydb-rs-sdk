@@ -302,24 +302,24 @@ mod tests {
         ))));
         assert!(matches!(result, Poll::Ready(Err(_))));
 
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 1);
-        assert_eq!(recorder.counter_value("ydb_grpc_errors_total"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 1);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 1);
         assert_eq!(
             recorder.counter_value_with_label(
-                "ydb_grpc_requests_total",
+                "ydb.grpc.client.requests",
                 "grpc_code",
                 "unavailable"
             ),
             1
         );
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             1
         );
         for label in ["service", "method"] {
             assert_eq!(
                 recorder
-                    .label_of_last("ydb_grpc_requests_total", label)
+                    .label_of_last("ydb.grpc.client.requests", label)
                     .as_deref(),
                 Some("unknown")
             );
@@ -334,9 +334,9 @@ mod tests {
             channel.track_poll_ready(Poll::Ready(Ok(()))),
             Poll::Ready(Ok(()))
         ));
-        assert_eq!(recorder.counter_value("ydb_grpc_requests_total"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_request_duration_seconds"),
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
             0
         );
     }

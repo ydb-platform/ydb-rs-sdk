@@ -53,46 +53,46 @@ async fn grpc_request_metrics_after_query() -> YdbResult<()> {
         ("grpc_code", "ok"),
     ] {
         assert!(
-            counter_value_with_label(&registry, "ydb_grpc_requests_total", key, value) >= 1,
-            "ydb_grpc_requests_total must have a series with {key}={value}"
+            counter_value_with_label(&registry, "ydb_grpc_client_requests", key, value) >= 1,
+            "ydb_grpc_client_requests must have a series with {key}={value}"
         );
     }
     assert_eq!(
-        counter_label_value(&registry, "ydb_grpc_requests_total", "endpoint"),
+        counter_label_value(&registry, "ydb_grpc_client_requests", "endpoint"),
         None
     );
     // The pooled one-shot also goes through CreateSession. AttachSession is a
     // long-lived stream and must not be completed merely on response headers.
     for method in ["CreateSession", "ExecuteQuery"] {
         assert!(
-            counter_value_with_label(&registry, "ydb_grpc_requests_total", "method", method) >= 1,
-            "ydb_grpc_requests_total must count completed {method} RPCs"
+            counter_value_with_label(&registry, "ydb_grpc_client_requests", "method", method) >= 1,
+            "ydb_grpc_client_requests must count completed {method} RPCs"
         );
     }
 
     // Duration histogram: no grpc_code label, one sample per completed RPC.
     assert!(
-        histogram_sample_count(&registry, "ydb_grpc_request_duration_seconds") >= 1,
+        histogram_sample_count(&registry, "ydb_grpc_client_request_duration") >= 1,
         "each completed RPC must record a duration sample"
     );
     assert!(
-        histogram_sum(&registry, "ydb_grpc_request_duration_seconds") > 0.0,
-        "ydb_grpc_request_duration_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_grpc_client_request_duration") > 0.0,
+        "ydb_grpc_client_request_duration sum must be positive"
     );
 
     // Connection pool gauges and the establishment histogram. The channel is
     // lazy: the gauges track pool entries, `state=active` must be present.
     wait_for(|| {
-        gauge_value_with_label(&registry, "ydb_grpc_connections", "state", "active") == 1.0
+        gauge_value_with_label(&registry, "ydb_grpc_client_connections", "state", "active") == 1.0
     })
     .await;
     assert!(
-        histogram_sample_count(&registry, "ydb_grpc_connection_establish_seconds") >= 1,
+        histogram_sample_count(&registry, "ydb_grpc_client_connection_establish_duration") >= 1,
         "channel establishment must record a duration sample"
     );
     assert!(
-        histogram_sum(&registry, "ydb_grpc_connection_establish_seconds") > 0.0,
-        "ydb_grpc_connection_establish_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_grpc_client_connection_establish_duration") > 0.0,
+        "ydb_grpc_client_connection_establish_duration sum must be positive"
     );
 
     Ok(())
@@ -130,7 +130,7 @@ async fn grpc_error_metrics_on_failed_rpc() -> YdbResult<()> {
     wait_for(|| {
         counter_value_with_label(
             &registry,
-            "ydb_grpc_requests_total",
+            "ydb_grpc_client_requests",
             "grpc_code",
             "unavailable",
         ) >= 1
@@ -139,21 +139,21 @@ async fn grpc_error_metrics_on_failed_rpc() -> YdbResult<()> {
     assert!(
         counter_value_with_label(
             &registry,
-            "ydb_grpc_requests_total",
+            "ydb_grpc_client_requests",
             "method",
             "CreateSession"
         ) >= 1,
-        "the failed RPC must be counted in ydb_grpc_requests_total"
+        "the failed RPC must be counted in ydb_grpc_client_requests"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_grpc_errors_total",
+            "ydb_grpc_client_errors",
             "grpc_code",
             "unavailable"
         ),
         1,
-        "one failed RPC must increment ydb_grpc_errors_total exactly once"
+        "one failed RPC must increment ydb_grpc_client_errors exactly once"
     );
 
     Ok(())
@@ -192,7 +192,7 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
         "query must preserve the auth header error: {error:?}"
     );
 
-    for name in ["ydb_grpc_requests_total", "ydb_grpc_errors_total"] {
+    for name in ["ydb_grpc_client_requests", "ydb_grpc_client_errors"] {
         assert_eq!(
             counter_value(&registry, name),
             0,
@@ -200,23 +200,23 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
         );
     }
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_grpc_request_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_grpc_client_request_duration"),
         0,
         "credentials failure before the channel must not record RPC duration"
     );
     assert_eq!(
-        counter_value(&registry, "ydb_grpc_stream_messages_total"),
+        counter_value(&registry, "ydb_grpc_client_stream_messages"),
         0,
         "credentials failure before the channel must not record stream messages"
     );
     // Channel-pool initialization happens before Auth runs and is not an RPC.
     assert_eq!(
-        gauge_value_with_label(&registry, "ydb_grpc_connections", "state", "active"),
+        gauge_value_with_label(&registry, "ydb_grpc_client_connections", "state", "active"),
         1.0,
         "the failed RPC must retain its initialized lazy channel-pool entry"
     );
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_grpc_connection_establish_seconds"),
+        histogram_sample_count(&registry, "ydb_grpc_client_connection_establish_duration"),
         1,
         "channel initialization must remain separate from the rejected RPC"
     );
@@ -247,7 +247,7 @@ async fn credentials_provider_failure_during_build_does_not_record_transport_req
         "client build must fail when the credentials provider cannot create the initial token"
     );
 
-    for name in ["ydb_grpc_requests_total", "ydb_grpc_errors_total"] {
+    for name in ["ydb_grpc_client_requests", "ydb_grpc_client_errors"] {
         assert_eq!(
             counter_value(&registry, name),
             0,
@@ -255,7 +255,7 @@ async fn credentials_provider_failure_during_build_does_not_record_transport_req
         );
     }
     assert_eq!(
-        histogram_sample_count(&registry, "ydb_grpc_request_duration_seconds"),
+        histogram_sample_count(&registry, "ydb_grpc_client_request_duration"),
         0,
         "build-time credentials provider failure must not record RPC duration"
     );
@@ -281,7 +281,7 @@ async fn grpc_stream_messages_total_on_execute_query() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_grpc_stream_messages_total",
+            "ydb_grpc_client_stream_messages",
             &[("method", "ExecuteQuery"), ("direction", "received")]
         ),
         2,
@@ -309,7 +309,7 @@ async fn grpc_stream_messages_total_on_primed_execute_query() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_labels(
             &registry,
-            "ydb_grpc_stream_messages_total",
+            "ydb_grpc_client_stream_messages",
             &[("method", "ExecuteQuery"), ("direction", "received")]
         ),
         2,
@@ -374,11 +374,11 @@ async fn grpc_stream_messages_total_on_topic_stream() -> YdbResult<()> {
         assert!(
             counter_value_with_label(
                 &registry,
-                "ydb_grpc_stream_messages_total",
+                "ydb_grpc_client_stream_messages",
                 "direction",
                 direction
             ) >= 1,
-            "ydb_grpc_stream_messages_total must count {direction} stream messages"
+            "ydb_grpc_client_stream_messages must count {direction} stream messages"
         );
     }
     for (key, value) in [
@@ -387,8 +387,8 @@ async fn grpc_stream_messages_total_on_topic_stream() -> YdbResult<()> {
         ("endpoint", endpoint_authority(&server)),
     ] {
         assert!(
-            counter_value_with_label(&registry, "ydb_grpc_stream_messages_total", key, value) >= 1,
-            "ydb_grpc_stream_messages_total must carry {key}={value}"
+            counter_value_with_label(&registry, "ydb_grpc_client_stream_messages", key, value) >= 1,
+            "ydb_grpc_client_stream_messages must carry {key}={value}"
         );
     }
 
@@ -396,13 +396,18 @@ async fn grpc_stream_messages_total_on_topic_stream() -> YdbResult<()> {
     // request and stream series directly so their URI labels cannot drift.
     drop(reader);
     wait_for(|| {
-        counter_value_with_label(&registry, "ydb_grpc_requests_total", "method", "StreamRead") >= 1
+        counter_value_with_label(
+            &registry,
+            "ydb_grpc_client_requests",
+            "method",
+            "StreamRead",
+        ) >= 1
     })
     .await;
     for key in ["service", "method"] {
         let stream_label = counter_label_value_for_series(
             &registry,
-            "ydb_grpc_stream_messages_total",
+            "ydb_grpc_client_stream_messages",
             "method",
             "StreamRead",
             key,
@@ -410,7 +415,7 @@ async fn grpc_stream_messages_total_on_topic_stream() -> YdbResult<()> {
         .expect("StreamRead stream series must exist");
         let request_label = counter_label_value_for_series(
             &registry,
-            "ydb_grpc_requests_total",
+            "ydb_grpc_client_requests",
             "method",
             "StreamRead",
             key,

@@ -202,7 +202,7 @@ mod tests {
             .send(stream_write_message::FromClient::default())
             .expect("cloned sender send must succeed");
         assert_eq!(
-            recorder.counter_value("ydb_grpc_stream_messages_total"),
+            recorder.counter_value("ydb.grpc.client.stream.messages"),
             0,
             "queueing a message must not count it before tonic polls the request stream"
         );
@@ -213,32 +213,32 @@ mod tests {
                 .await
                 .expect("three request messages must reach tonic");
             assert_eq!(
-                recorder.counter_value("ydb_grpc_stream_messages_total"),
+                recorder.counter_value("ydb.grpc.client.stream.messages"),
                 expected,
                 "init, wrapper, and cloned-sender messages must each count once"
             );
         }
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_stream_messages_total", "direction")
+                .label_of_last("ydb.grpc.client.stream.messages", "direction")
                 .as_deref(),
             Some("sent")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_stream_messages_total", "service")
+                .label_of_last("ydb.grpc.client.stream.messages", "service")
                 .as_deref(),
             Some("Ydb.Topic.V1.TopicService")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_stream_messages_total", "method")
+                .label_of_last("ydb.grpc.client.stream.messages", "method")
                 .as_deref(),
             Some("StreamWrite")
         );
         assert_eq!(
             recorder
-                .label_of_last("ydb_grpc_stream_messages_total", "endpoint")
+                .label_of_last("ydb.grpc.client.stream.messages", "endpoint")
                 .as_deref(),
             Some("host:2135")
         );

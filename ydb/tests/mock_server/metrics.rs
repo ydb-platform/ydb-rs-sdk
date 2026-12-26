@@ -88,14 +88,24 @@ fn unit(unit: MetricUnit) -> Option<metrics::Unit> {
     }
 }
 
+fn prometheus_name(name: &str) -> String {
+    name.replace('.', "_")
+}
+
 fn key(description: &MetricDescription, labels: &[MetricLabel]) -> metrics::Key {
-    metrics::Key::from_parts(
-        description.name().to_string(),
-        labels
-            .iter()
-            .map(|label| metrics::Label::new(label.key().to_string(), label.value().to_string()))
-            .collect::<Vec<_>>(),
-    )
+    let mut labels = labels
+        .iter()
+        .map(|label| metrics::Label::new(prometheus_name(label.key()), label.value().to_string()))
+        .collect::<Vec<_>>();
+    if description.name() == "ydb.client.retry.duration"
+        && !labels.iter().any(|label| label.key() == "transaction_name")
+    {
+        // Unlike metrics-exporter-prometheus, this test backend requires every
+        // series in a family to have the same label keys. Preserve the canonical
+        // non-transaction series by padding only its test-backend representation.
+        labels.push(metrics::Label::new("transaction_name", ""));
+    }
+    metrics::Key::from_parts(prometheus_name(description.name()), labels)
 }
 
 impl MetricsBackend for PrometheusBackend {
@@ -105,7 +115,7 @@ impl MetricsBackend for PrometheusBackend {
         labels: &[MetricLabel],
     ) -> Arc<dyn Counter> {
         self.0.describe_counter(
-            metrics::KeyName::from(description.name().to_string()),
+            metrics::KeyName::from(prometheus_name(description.name())),
             unit(description.unit()),
             metrics::SharedString::from(description.description().to_string()),
         );
@@ -121,7 +131,7 @@ impl MetricsBackend for PrometheusBackend {
         labels: &[MetricLabel],
     ) -> Arc<dyn Gauge> {
         self.0.describe_gauge(
-            metrics::KeyName::from(description.name().to_string()),
+            metrics::KeyName::from(prometheus_name(description.name())),
             unit(description.unit()),
             metrics::SharedString::from(description.description().to_string()),
         );
@@ -137,7 +147,7 @@ impl MetricsBackend for PrometheusBackend {
         labels: &[MetricLabel],
     ) -> Arc<dyn Histogram> {
         self.0.describe_histogram(
-            metrics::KeyName::from(description.name().to_string()),
+            metrics::KeyName::from(prometheus_name(description.name())),
             unit(description.unit()),
             metrics::SharedString::from(description.description().to_string()),
         );

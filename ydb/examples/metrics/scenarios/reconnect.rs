@@ -7,13 +7,13 @@
 //! the example without a client.
 //!
 //! Moves:
-//! - `ydb_new_client_counter` on every rebuild;
-//! - `ydb_grpc_connections{state="connecting"|"active"}` and
-//!   `ydb_grpc_connection_establish_seconds{result="ok"}` for the new
+//! - `ydb_client_driver_created` on every rebuild;
+//! - `ydb_grpc_client_connections{state="connecting"|"active"}` and
+//!   `ydb_grpc_client_connection_establish_duration{result="ok"}` for the new
 //!   driver's pool entries;
-//! - discovery RPCs in `ydb_grpc_requests_total{service="...DiscoveryService"}`;
+//! - discovery RPCs in `ydb_grpc_client_requests{service="...DiscoveryService"}`;
 //! - dropping the old driver shuts its session pool down:
-//!   `ydb_session_pool_sessions_closed_total{reason="shutdown"}`.
+//!   `ydb_query_session_closed{reason="pool_graceful_shutdown"}`.
 
 use std::sync::Arc;
 use std::time::Duration;

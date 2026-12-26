@@ -19,8 +19,8 @@ const DURATION_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Buckets for query result size histograms (`ydb_query_result_rows` counts
-/// rows, `ydb_query_result_bytes` counts approximate bytes; both are u64).
+/// Buckets for query result size histograms (`ydb.query.operation.result.rows` counts
+/// rows, `ydb.query.operation.result.bytes` counts approximate bytes; both are u64).
 const RESULT_SIZE_BUCKETS: &[f64] = &[
     1.0,
     5.0,
@@ -48,31 +48,27 @@ pub(crate) fn install() -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let address = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port);
     PrometheusBuilder::new()
         .with_http_listener(address)
-        // New duration series end in `_seconds`; the two existing histograms
-        // predate that convention and are matched by their exact names.
-        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), DURATION_BUCKETS)?
+        // SDK registrations use OTel dot-names; the exporter sanitizes both
+        // metric names and these matchers before looking up histogram buckets.
+        .set_buckets_for_metric(Matcher::Suffix(".duration".to_string()), DURATION_BUCKETS)?
         .set_buckets_for_metric(
-            Matcher::Full("ydb_row_query_time_histogram".to_string()),
+            Matcher::Suffix(".create_time".to_string()),
             DURATION_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("ydb_transaction_row_query_time_histogram".to_string()),
-            DURATION_BUCKETS,
-        )?
-        .set_buckets_for_metric(
-            Matcher::Full("ydb_query_result_rows".to_string()),
+            Matcher::Full("ydb.query.operation.result.rows".to_string()),
             RESULT_SIZE_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("ydb_query_result_bytes".to_string()),
+            Matcher::Full("ydb.query.operation.result.bytes".to_string()),
             RESULT_SIZE_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("ydb_query_named_result_rows".to_string()),
+            Matcher::Full("ydb.query.named.result.rows".to_string()),
             RESULT_SIZE_BUCKETS,
         )?
         .set_buckets_for_metric(
-            Matcher::Full("ydb_query_named_result_bytes".to_string()),
+            Matcher::Full("ydb.query.named.result.bytes".to_string()),
             RESULT_SIZE_BUCKETS,
         )?
         .install()?;
@@ -95,9 +91,9 @@ mod tests {
         for panel in dashboard["panels"].as_array().expect("panels array") {
             let has_duration_target = panel["targets"].as_array().is_some_and(|targets| {
                 targets.iter().any(|target| {
-                    target["expr"]
-                        .as_str()
-                        .is_some_and(|expr| expr.contains("_seconds_bucket"))
+                    target["expr"].as_str().is_some_and(|expr| {
+                        expr.contains("_duration_bucket") || expr.contains("_create_time_bucket")
+                    })
                 })
             });
             if has_duration_target {

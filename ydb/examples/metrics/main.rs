@@ -4,7 +4,7 @@
 //!
 //! The example covers client, gRPC, session pool, and query service metrics.
 //! See `README.md` for the series list, scenario-to-metric map, and known
-//! limitations. In particular, `ydb_grpc_connections{state="idle"}` is never
+//! limitations. In particular, `ydb_grpc_client_connections{state="idle"}` is never
 //! emitted because channels are lazy and an idle live-socket state cannot be
 //! observed.
 
@@ -159,7 +159,7 @@ async fn main() -> YdbResult<()> {
     join_scenarios(tasks, std::time::Duration::from_secs(5)).await;
 
     // Dropping the last client handle shuts the session pool down and emits
-    // `ydb_session_pool_sessions_closed_total{reason="shutdown"}`. Keep the
+    // `ydb_query_session_closed{reason="pool_graceful_shutdown"}`. Keep the
     // Tokio runtime alive briefly so detached DeleteSession calls can finish.
     drop(client);
     wait_for_detached_cleanup(CLIENT_CLEANUP_GRACE).await;

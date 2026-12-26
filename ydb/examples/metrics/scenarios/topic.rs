@@ -2,14 +2,14 @@
 //! auto-commit, clean up.
 //!
 //! This scenario moves the gRPC stream series in both directions:
-//! - `ydb_grpc_stream_messages_total{direction="received"}` — every
+//! - `ydb_grpc_client_stream_messages{direction="received"}` — every
 //!   `StreamRead` part the reader receives (and the writer's init response);
-//! - `ydb_grpc_stream_messages_total{direction="sent"}` — writer messages,
+//! - `ydb_grpc_client_stream_messages{direction="sent"}` — writer messages,
 //!   including requests sent through cloned stream senders.
 //!
-//! Also moves: `ydb_new_topic_client_counter`, `ydb_new_scheme_client_counter`
+//! Also moves: `ydb_client_topic_created`, `ydb_client_scheme_created`
 //! (the topic lives in a created directory), scheme/topic gRPC RPCs in
-//! `ydb_grpc_requests_total`, and the session pool series via the unary
+//! `ydb_grpc_client_requests`, and the session pool series via the unary
 //! scheme/topic RPCs.
 
 use std::time::{Duration, Instant};

@@ -21,7 +21,7 @@ use crate::mock_server::query::parts::{status_part, success_part};
 use crate::mock_server::query::{ExecCountingHandler, QUERY_TX_ID, QueryIncoming, QueryReply};
 use crate::mock_server::server::MockServer;
 
-/// Default driver pool limit; asserted as the `ydb_session_pool_size_limit` gauge.
+/// Default driver pool limit; asserted as the `ydb_query_session_max` gauge.
 const DEFAULT_POOL_LIMIT: f64 = 50.0;
 
 async fn tx_upsert(client: &ydb::Client, val: i64) -> YdbResultWithCustomerErr<()> {
@@ -84,7 +84,7 @@ async fn cancelled_create_session_clears_gauges_and_records_one_cancellation() -
         .await?;
     let cancelled_before = counter_value_with_label(
         &registry,
-        "ydb_session_pool_acquire_total",
+        "ydb_query_session_acquire_completed",
         "result",
         "cancelled",
     );
@@ -96,7 +96,7 @@ async fn cancelled_create_session_clears_gauges_and_records_one_cancellation() -
         .expect("CreateSession must reach the mock before the deadline")
         .expect("CreateSession notification channel must remain open");
     assert_eq!(
-        gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", "creating"),
+        gauge_value(&registry, "ydb_query_session_creating"),
         1.0,
         "the test must cancel while CreateSession is in flight"
     );
@@ -107,22 +107,30 @@ async fn cancelled_create_session_clears_gauges_and_records_one_cancellation() -
         .expect_err("operation task must be cancelled");
     assert!(error.is_cancelled());
 
-    for state in ["active", "creating"] {
-        assert_eq!(
-            gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", state),
-            0.0,
-            "{state} gauge must be zero immediately after cancellation"
-        );
-    }
     assert_eq!(
-        gauge_value(&registry, "ydb_session_pool_pending_requests"),
+        gauge_value_with_label(
+            &registry,
+            "ydb_query_session_count",
+            "ydb_query_session_state",
+            "used",
+        ),
+        0.0,
+        "used gauge must be zero immediately after cancellation"
+    );
+    assert_eq!(
+        gauge_value(&registry, "ydb_query_session_creating"),
+        0.0,
+        "creating gauge must be zero immediately after cancellation"
+    );
+    assert_eq!(
+        gauge_value(&registry, "ydb_query_session_acquire_pending"),
         0.0,
         "pending gauge must remain zero when the semaphore slot was already acquired"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_session_pool_acquire_total",
+            "ydb_query_session_acquire_completed",
             "result",
             "cancelled",
         ),
@@ -145,64 +153,82 @@ async fn acquire_create_gauges_and_use_metrics() -> YdbResult<()> {
 
     // Acquire: counter and duration by result.
     assert!(
-        counter_value_with_label(&registry, "ydb_session_pool_acquire_total", "result", "ok") >= 1,
+        counter_value_with_label(
+            &registry,
+            "ydb_query_session_acquire_completed",
+            "result",
+            "ok"
+        ) >= 1,
         "one successful acquire must be counted"
     );
     assert!(
         histogram_sample_count_with_label(
             &registry,
-            "ydb_session_pool_acquire_seconds",
+            "ydb_query_session_acquire_duration",
             "result",
             "ok"
         ) >= 1,
         "one acquire duration must be recorded"
     );
     assert!(
-        histogram_sum(&registry, "ydb_session_pool_acquire_seconds") > 0.0,
-        "ydb_session_pool_acquire_seconds sum must be positive"
+        histogram_sum(&registry, "ydb_query_session_acquire_duration") > 0.0,
+        "ydb_query_session_acquire_duration sum must be positive"
     );
 
     // Session creation: counter and duration.
     assert!(
-        counter_value(&registry, "ydb_session_pool_sessions_created_total") >= 1,
+        counter_value(&registry, "ydb_query_session_created") >= 1,
         "the pooled call must create at least one session"
     );
     assert!(
-        histogram_sample_count(&registry, "ydb_session_pool_session_create_seconds") >= 1,
+        histogram_sample_count(&registry, "ydb_query_session_create_time") >= 1,
         "session creation duration must be recorded"
     );
 
     // Session lease duration.
     assert!(
-        histogram_sample_count(&registry, "ydb_session_pool_session_use_seconds") >= 1,
+        histogram_sample_count(&registry, "ydb_query_session_use_duration") >= 1,
         "returning the session must record a use duration"
     );
 
     // Gauges are re-emitted synchronously at pool mutations; the returned
     // session must show up as idle. Poll to also absorb background release.
     wait_for(|| {
-        gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", "idle") == 1.0
+        gauge_value_with_label(
+            &registry,
+            "ydb_query_session_count",
+            "ydb_query_session_state",
+            "idle",
+        ) == 1.0
     })
     .await;
-    for state in ["active", "creating"] {
-        assert!(
-            metric_series_present(&registry, "ydb_session_pool_sessions", "state", state),
-            "ydb_session_pool_sessions must have a {{state={state}}} series"
-        );
-    }
+    assert!(metric_series_present(
+        &registry,
+        "ydb_query_session_count",
+        "ydb_query_session_state",
+        "used",
+    ));
+    assert!(metric_present(&registry, "ydb_query_session_creating"));
+    let pool_name = format!("{}{}", endpoint_authority(&server), DATABASE);
+    assert!(metric_series_present(
+        &registry,
+        "ydb_query_session_count",
+        "ydb_query_session_pool_name",
+        &pool_name,
+    ));
     assert_eq!(
-        gauge_value(&registry, "ydb_session_pool_size_limit"),
+        gauge_value(&registry, "ydb_query_session_max"),
         DEFAULT_POOL_LIMIT,
-        "ydb_session_pool_size_limit must mirror the driver pool limit"
+        "ydb_query_session_max must mirror the driver pool limit"
     );
     assert!(
-        metric_present(&registry, "ydb_session_pool_pending_requests"),
-        "ydb_session_pool_pending_requests must be registered"
+        metric_present(&registry, "ydb_query_session_acquire_pending"),
+        "ydb_query_session_acquire_pending must be registered"
     );
     assert_eq!(
-        metric_help(&registry, "ydb_session_pool_sessions"),
-        "ydb session pool entries by state (idle, active, creating)",
-        "one metric family must describe every exposed state"
+        metric_help(&registry, "ydb_query_session_count"),
+        "ydb session pool entries by state (idle, used)",
+        "one canonical metric family must describe idle and used states"
     );
 
     Ok(())
@@ -270,18 +296,23 @@ async fn scheme_errors_release_session_without_transport_cancellation() -> YdbRe
     query_client.exec("SELECT 1").await?;
 
     wait_for(|| {
-        gauge_value_with_label(&registry, "ydb_session_pool_sessions", "state", "idle") == 1.0
+        gauge_value_with_label(
+            &registry,
+            "ydb_query_session_count",
+            "ydb_query_session_state",
+            "idle",
+        ) == 1.0
     })
     .await;
     assert_eq!(
-        counter_value(&registry, "ydb_session_pool_sessions_created_total"),
+        counter_value(&registry, "ydb_query_session_created"),
         1,
         "both non-discard errors must return the same session to the pool"
     );
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_session_pool_sessions_closed_total",
+            "ydb_query_session_closed",
             "reason",
             "bad_session"
         ),
@@ -290,7 +321,7 @@ async fn scheme_errors_release_session_without_transport_cancellation() -> YdbRe
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_grpc_requests_total",
+            "ydb_grpc_client_requests",
             "grpc_code",
             "cancelled"
         ),
@@ -350,7 +381,7 @@ async fn bad_session_operation_closes_session_with_reason() -> YdbResult<()> {
     wait_for(|| {
         counter_value_with_label(
             &registry,
-            "ydb_session_pool_sessions_closed_total",
+            "ydb_query_session_closed",
             "reason",
             "bad_session",
         ) >= 1
@@ -386,12 +417,12 @@ async fn idle_expired_session_closed_on_next_acquire() -> YdbResult<()> {
     assert_eq!(
         counter_value_with_label(
             &registry,
-            "ydb_session_pool_sessions_closed_total",
+            "ydb_query_session_closed",
             "reason",
-            "idle_ttl"
+            "pool_idle_timeout"
         ),
         1,
-        "the expired idle session must be closed with the idle_ttl reason on the next acquire"
+        "the expired idle session must be closed with pool_idle_timeout on the next acquire"
     );
 
     Ok(())
@@ -404,6 +435,7 @@ enum AttachStreamOutcome {
     Fail,
     SessionShutdown,
     NodeShutdown,
+    YdbStatus(StatusCode),
 }
 
 /// Drives the AttachSession stream through a selected lifecycle outcome and
@@ -485,6 +517,21 @@ impl Handler for AttachStreamHandler {
                             .send(Reply::Query(QueryReply::AttachSessionClose { stream_id }))
                             .expect("mock response channel must remain open");
                     }
+                    AttachStreamOutcome::YdbStatus(status) => {
+                        self.replies
+                            .send(Reply::Query(QueryReply::AttachSession {
+                                stream_id,
+                                state: SessionState {
+                                    status: status as i32,
+                                    issues: Vec::new(),
+                                    session_hint: None,
+                                },
+                            }))
+                            .expect("mock response channel must remain open");
+                        self.replies
+                            .send(Reply::Query(QueryReply::AttachSessionClose { stream_id }))
+                            .expect("mock response channel must remain open");
+                    }
                 }
                 None
             }
@@ -503,17 +550,36 @@ impl Handler for AttachStreamHandler {
 #[tracing_test::traced_test]
 async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
     for (outcome, stream_reason, close_reason) in [
-        (AttachStreamOutcome::Close, "stream_closed", "bad_session"),
-        (AttachStreamOutcome::Fail, "error", "keepalive_failed"),
+        (AttachStreamOutcome::Close, "attach_closed", "attach_closed"),
+        (
+            AttachStreamOutcome::Fail,
+            "transport_error",
+            "transport_error",
+        ),
         (
             AttachStreamOutcome::SessionShutdown,
             "session_shutdown",
-            "bad_session",
+            "session_shutdown",
         ),
         (
             AttachStreamOutcome::NodeShutdown,
             "node_shutdown",
+            "node_shutdown",
+        ),
+        (
+            AttachStreamOutcome::YdbStatus(StatusCode::BadSession),
+            "attach_closed",
             "bad_session",
+        ),
+        (
+            AttachStreamOutcome::YdbStatus(StatusCode::SessionExpired),
+            "attach_closed",
+            "bad_session",
+        ),
+        (
+            AttachStreamOutcome::YdbStatus(StatusCode::SessionBusy),
+            "attach_closed",
+            "attach_closed",
         ),
     ] {
         let (registry, recorder) = test_recorder();
@@ -530,15 +596,47 @@ async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
         // Keep the lease inside ExecuteQuery until the listener records the terminal
         // event. On this current-thread runtime the listener then updates health without
         // an intervening await, so the lease cannot be returned before that update.
-        wait_for(|| {
+        wait_for(|| counter_value(&registry, "ydb_query_session_attach_stream_closed") >= 1).await;
+        assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_session_pool_attach_stream_closed_total",
+                "ydb_query_session_attach_stream_closed",
                 "reason",
                 stream_reason,
-            ) >= 1
-        })
-        .await;
+            ),
+            1,
+            "the terminal attach-stream cause must use the approved reason"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_attach_stream_closed",
+                "reason",
+                "transport_error",
+            ),
+            u64::from(stream_reason == "transport_error"),
+            "a terminal YDB session status must not become a transport error"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_attach_stream_closed",
+                "reason",
+                "bad_session",
+            ),
+            0,
+            "an attach-stream terminal event must not emit bad_session"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_attach_stream_closed",
+                "reason",
+                "session_busy",
+            ),
+            0,
+            "an attach-stream terminal event must not emit session_busy"
+        );
         reply_tx
             .send(Reply::Query(QueryReply::ExecuteQuery {
                 stream_id,
@@ -554,15 +652,47 @@ async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
             .expect("operation task must not panic")
             .expect("operation must succeed");
 
-        wait_for(|| {
+        wait_for(|| counter_value(&registry, "ydb_query_session_closed") >= 1).await;
+        assert_eq!(
             counter_value_with_label(
                 &registry,
-                "ydb_session_pool_sessions_closed_total",
+                "ydb_query_session_closed",
                 "reason",
                 close_reason,
-            ) >= 1
-        })
-        .await;
+            ),
+            1,
+            "the terminal session close must preserve its distinct cause"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_closed",
+                "reason",
+                "transport_error",
+            ),
+            u64::from(close_reason == "transport_error"),
+            "a terminal YDB session status must close as bad_session"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_closed",
+                "reason",
+                "bad_session",
+            ),
+            u64::from(close_reason == "bad_session"),
+            "session close must emit bad_session only for BadSession or SessionExpired"
+        );
+        assert_eq!(
+            counter_value_with_label(
+                &registry,
+                "ydb_query_session_closed",
+                "reason",
+                "session_busy",
+            ),
+            0,
+            "session close must not emit the forbidden session_busy reason"
+        );
     }
 
     Ok(())
@@ -579,16 +709,10 @@ async fn attach_failure_before_active_emits_no_session_lifecycle_metrics() -> Yd
 
     let result = tx_upsert(&client, 1).await;
     assert!(result.is_err(), "attach failure must fail the operation");
+    assert_eq!(counter_value(&registry, "ydb_query_session_created"), 0);
+    assert_eq!(counter_value(&registry, "ydb_query_session_closed"), 0);
     assert_eq!(
-        counter_value(&registry, "ydb_session_pool_sessions_created_total"),
-        0
-    );
-    assert_eq!(
-        counter_value(&registry, "ydb_session_pool_sessions_closed_total"),
-        0
-    );
-    assert_eq!(
-        counter_value(&registry, "ydb_session_pool_attach_stream_closed_total"),
+        counter_value(&registry, "ydb_query_session_attach_stream_closed"),
         0,
         "a failed attach must not spawn a listener or emit its terminal event"
     );

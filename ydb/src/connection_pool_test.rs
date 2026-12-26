@@ -167,7 +167,7 @@ mod metrics_tests {
         pool.connection(&uri).await?;
 
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             0.0,
             "connecting must return to zero after the attempt"
         );
@@ -177,7 +177,8 @@ mod metrics_tests {
             "successful connection must count as active"
         );
 
-        let observations = recorder.histogram_observations("ydb_grpc_connection_establish_seconds");
+        let observations =
+            recorder.histogram_observations("ydb.grpc.client.connection.establish.duration");
         assert_eq!(observations.len(), 1, "exactly one establish observation");
         assert!(
             observations[0] >= 0.0,
@@ -195,21 +196,22 @@ mod metrics_tests {
         assert!(result.is_err(), "mock connection must fail");
 
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             0.0,
             "connecting must return to zero after the attempt"
         );
         assert_eq!(recorder.active_grpc_connections(), 0.0);
         assert_eq!(
-            recorder.keys("ydb_grpc_connections").len(),
+            recorder.keys("ydb.grpc.client.connections").len(),
             1,
             "a failed attempt must not create a failed or active gauge series"
         );
 
-        let observations = recorder.histogram_observations("ydb_grpc_connection_establish_seconds");
+        let observations =
+            recorder.histogram_observations("ydb.grpc.client.connection.establish.duration");
         assert_eq!(observations.len(), 1);
         assert_eq!(
-            recorder.label_of_last("ydb_grpc_connection_establish_seconds", "result"),
+            recorder.label_of_last("ydb.grpc.client.connection.establish.duration", "result"),
             Some("error".to_string())
         );
         Ok(())
@@ -225,7 +227,7 @@ mod metrics_tests {
 
         assert_eq!(
             recorder
-                .histogram_observations("ydb_grpc_connection_establish_seconds")
+                .histogram_observations("ydb.grpc.client.connection.establish.duration")
                 .len(),
             1,
             "pooled channel reuse must not re-record establishment"
@@ -257,12 +259,12 @@ mod metrics_tests {
         CONCURRENT_INIT_STARTED.wait().await;
         tokio::task::yield_now().await;
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             1.0,
             "only the initializer may count an in-flight attempt"
         );
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_connection_establish_seconds"),
+            recorder.histogram_count("ydb.grpc.client.connection.establish.duration"),
             0
         );
 
@@ -271,12 +273,12 @@ mod metrics_tests {
         second.await.unwrap()?;
 
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_connection_establish_seconds"),
+            recorder.histogram_count("ydb.grpc.client.connection.establish.duration"),
             1,
             "concurrent waiters must not record establishment"
         );
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             0.0
         );
         assert_eq!(
@@ -301,19 +303,19 @@ mod metrics_tests {
 
         CANCELLED_INIT_STARTED.wait().await;
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             1.0
         );
 
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(
-            recorder.gauge_value_with_label("ydb_grpc_connections", "state", "connecting"),
+            recorder.gauge_value_with_label("ydb.grpc.client.connections", "state", "connecting"),
             0.0,
             "dropping the initializer must balance connecting"
         );
         assert_eq!(
-            recorder.histogram_count("ydb_grpc_connection_establish_seconds"),
+            recorder.histogram_count("ydb.grpc.client.connection.establish.duration"),
             0,
             "a cancelled attempt has no establishment result"
         );
@@ -526,7 +528,11 @@ mod removed_entry_lifetime_tests {
             .expect("active attach stream must accept a server message");
         assert!(attach.message().await?.is_some());
         assert_eq!(
-            recorder.counter_value_with_label("ydb_grpc_requests_total", "method", "CreateSession"),
+            recorder.counter_value_with_label(
+                "ydb.grpc.client.requests",
+                "method",
+                "CreateSession"
+            ),
             2,
             "the issued channel must complete new RPCs after pool-entry removal"
         );

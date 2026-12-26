@@ -17,7 +17,7 @@
         "type": "query",
         "datasource": { "type": "prometheus", "uid": "victoria" },
         "query": {
-          "query": "label_values(ydb_new_client_counter, driver_name)",
+          "query": "label_values(ydb_client_driver_created, driver_name)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,
@@ -59,7 +59,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (__name__) (rate({__name__=~\"ydb_new_(client|table_client|query_client|scheme_client|topic_client)_counter\", driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (__name__) (rate({__name__=~\"ydb_client_(driver|table|query|scheme|topic)_created\", driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{__name__}}",
           "range": true
         }
@@ -82,7 +82,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (__name__) (rate({__name__=~\"ydb_client_(query_row|transaction_query_row|transaction_exec|transaction_commit|transaction_rollback)_counter\", driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (__name__) (rate({__name__=~\"ydb_client_(query_row|transaction_query_row|transaction_exec|transaction_commit|transaction_rollback)_calls\", driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{__name__}}",
           "range": true
         }
@@ -105,19 +105,19 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(ydb_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ydb_client_retry_duration_bucket{driver_name=~\"$driver\",operation_name=\"ExecuteQuery\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_client_retry_duration_bucket{driver_name=~\"$driver\",operation_name=\"ExecuteQuery\"}[$__rate_interval])))",
           "legendFormat": "p95",
           "range": true
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(ydb_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ydb_client_retry_duration_bucket{driver_name=~\"$driver\",operation_name=\"ExecuteQuery\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "range": true
         }
@@ -140,19 +140,19 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(ydb_transaction_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ydb_client_operation_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "p50",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_transaction_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_client_operation_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "p95",
           "range": true
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(ydb_transaction_row_query_time_histogram_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ydb_client_operation_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "range": true
         }
@@ -183,8 +183,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation, result) (rate(ydb_query_operations_total{driver_name=~\"$driver\"}[$__rate_interval]))",
-          "legendFormat": "{{operation}} / {{result}}",
+          "expr": "sum by (query_operation, result) (rate(ydb_query_operation_completed{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "legendFormat": "{{query_operation}} / {{result}}",
           "range": true
         }
       ]
@@ -206,8 +206,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(ydb_query_operation_duration_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
-          "legendFormat": "{{operation}}",
+          "expr": "histogram_quantile(0.95, sum by (le, query_operation) (rate(ydb_query_operation_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "legendFormat": "{{query_operation}}",
           "range": true
         }
       ]
@@ -229,8 +229,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(ydb_query_result_rows_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
-          "legendFormat": "{{operation}}",
+          "expr": "histogram_quantile(0.95, sum by (le, query_operation) (rate(ydb_query_operation_result_rows_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "legendFormat": "{{query_operation}}",
           "range": true
         }
       ]
@@ -252,8 +252,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(ydb_query_result_bytes_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
-          "legendFormat": "{{operation}}",
+          "expr": "histogram_quantile(0.95, sum by (le, query_operation) (rate(ydb_query_operation_result_bytes_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "legendFormat": "{{query_operation}}",
           "range": true
         }
       ]
@@ -275,8 +275,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation, status_code) (rate(ydb_query_errors_total{driver_name=~\"$driver\"}[$__rate_interval]))",
-          "legendFormat": "{{operation}} / {{status_code}}",
+          "expr": "sum by (query_operation, status_code) (rate(ydb_query_operation_failed{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "legendFormat": "{{query_operation}} / {{status_code}}",
           "range": true
         }
       ]
@@ -298,13 +298,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (rate(ydb_query_transactions_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(ydb_query_transaction_completed{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "sum by (result) (rate(ydb_query_transactions_total{driver_name=~\"$driver\",transaction_name=\"transfer\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(ydb_query_transaction_completed{driver_name=~\"$driver\",transaction_name=\"transfer\"}[$__rate_interval]))",
           "legendFormat": "transfer / {{result}}",
           "range": true
         }
@@ -327,7 +327,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_query_transaction_duration_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_client_retry_duration_bucket{driver_name=~\"$driver\",operation_name=\"RetryTransaction\"}[$__rate_interval])))",
           "legendFormat": "p95",
           "range": true
         }
@@ -350,7 +350,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status_code) (rate(ydb_query_transaction_retries_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (status_code) (rate(ydb_query_transaction_retry_started{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{status_code}}",
           "range": true
         }
@@ -373,13 +373,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (query_name, result) (rate(ydb_query_named_operations_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (query_name, result) (rate(ydb_query_named_operation_completed{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{query_name}} / {{result}}",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "sum by (query_name, result) (rate(ydb_query_named_operations_total{driver_name=~\"$driver\",transaction_name=\"transfer\"}[$__rate_interval]))",
+          "expr": "sum by (query_name, result) (rate(ydb_query_named_operation_completed{driver_name=~\"$driver\",transaction_name=\"transfer\"}[$__rate_interval]))",
           "legendFormat": "transfer / {{query_name}} / {{result}}",
           "range": true
         }
@@ -402,7 +402,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, query_name) (rate(ydb_query_named_operation_duration_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, query_name) (rate(ydb_query_named_operation_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "{{query_name}}",
           "range": true
         }
@@ -425,7 +425,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (query_name, status_code) (rate(ydb_query_named_errors_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (query_name, status_code) (rate(ydb_query_named_operation_failed{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{query_name}} / {{status_code}}",
           "range": true
         }
@@ -479,14 +479,20 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "ydb_session_pool_sessions{driver_name=~\"$driver\"}",
-          "legendFormat": "{{state}}",
+          "expr": "ydb_query_session_count{driver_name=~\"$driver\"}",
+          "legendFormat": "{{ydb_query_session_pool_name}} / {{ydb_query_session_state}}",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "ydb_session_pool_size_limit{driver_name=~\"$driver\"}",
+          "expr": "ydb_query_session_max{driver_name=~\"$driver\"}",
           "legendFormat": "limit",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "ydb_query_session_creating{driver_name=~\"$driver\"}",
+          "legendFormat": "{{ydb_query_session_pool_name}} / creating",
           "range": true
         }
       ]
@@ -508,7 +514,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "ydb_session_pool_pending_requests{driver_name=~\"$driver\"}",
+          "expr": "ydb_query_session_acquire_pending{driver_name=~\"$driver\"}",
           "legendFormat": "pending",
           "range": true
         }
@@ -531,7 +537,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (result) (rate(ydb_session_pool_acquire_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (result) (rate(ydb_query_session_acquire_completed{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{result}}",
           "range": true
         }
@@ -554,7 +560,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, result) (rate(ydb_session_pool_acquire_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, result) (rate(ydb_query_session_acquire_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "{{result}}",
           "range": true
         }
@@ -563,7 +569,7 @@
     {
       "id": 25,
       "type": "timeseries",
-      "title": "Sessions created / closed rate",
+      "title": "Sessions created / closed / retired rate",
       "datasource": { "type": "prometheus", "uid": "victoria" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 83 },
       "fieldConfig": {
@@ -577,14 +583,20 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(ydb_session_pool_sessions_created_total{driver_name=~\"$driver\"}[$__rate_interval])",
+          "expr": "rate(ydb_query_session_created{driver_name=~\"$driver\"}[$__rate_interval])",
           "legendFormat": "created",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "sum by (reason) (rate(ydb_session_pool_sessions_closed_total{driver_name=~\"$driver\"}[$__rate_interval]))",
-          "legendFormat": "closed: {{reason}}",
+          "expr": "sum by (ydb_query_session_pool_name, reason) (rate(ydb_query_session_closed{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "legendFormat": "closed: {{ydb_query_session_pool_name}} / {{reason}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (ydb_query_session_pool_name, reason) (rate(ydb_query_session_retired{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "legendFormat": "retired: {{ydb_query_session_pool_name}} / {{reason}}",
           "range": true
         }
       ]
@@ -606,13 +618,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_session_pool_session_create_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_query_session_create_time_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "create",
           "range": true
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_session_pool_session_use_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ydb_query_session_use_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "use",
           "range": true
         }
@@ -635,7 +647,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason) (rate(ydb_session_pool_attach_stream_closed_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (reason) (rate(ydb_query_session_attach_stream_closed{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{reason}}",
           "range": true
         }
@@ -666,7 +678,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (service, method, grpc_code) (rate(ydb_grpc_requests_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (service, method, grpc_code) (rate(ydb_grpc_client_requests{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{service}} / {{method}} / {{grpc_code}}",
           "range": true
         }
@@ -689,7 +701,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, service, method) (rate(ydb_grpc_request_duration_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, service, method) (rate(ydb_grpc_client_request_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "{{service}} / {{method}}",
           "range": true
         }
@@ -713,7 +725,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (endpoint, grpc_code) (rate(ydb_grpc_errors_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (endpoint, grpc_code) (rate(ydb_grpc_client_errors{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{endpoint}} / {{grpc_code}}",
           "range": true
         }
@@ -737,7 +749,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (service, method, direction) (rate(ydb_grpc_stream_messages_total{driver_name=~\"$driver\"}[$__rate_interval]))",
+          "expr": "sum by (service, method, direction) (rate(ydb_grpc_client_stream_messages{driver_name=~\"$driver\"}[$__rate_interval]))",
           "legendFormat": "{{service}} / {{method}} / {{direction}}",
           "range": true
         }
@@ -761,7 +773,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "ydb_grpc_connections{driver_name=~\"$driver\"}",
+          "expr": "ydb_grpc_client_connections{driver_name=~\"$driver\"}",
           "legendFormat": "{{endpoint}} / {{state}}",
           "range": true
         }
@@ -784,7 +796,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le, endpoint, result) (rate(ydb_grpc_connection_establish_seconds_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, endpoint, result) (rate(ydb_grpc_client_connection_establish_duration_bucket{driver_name=~\"$driver\"}[$__rate_interval])))",
           "legendFormat": "{{endpoint}} / {{result}}",
           "range": true
         }

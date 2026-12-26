@@ -58,7 +58,7 @@ rejected for scenarios `2`–`4`.
 
 Shutdown: Ctrl+C or `kill -TERM`. Scenarios share a 5 s grace period;
 unresponsive tasks are then aborted and awaited. The client is dropped last,
-which emits `ydb_session_pool_sessions_closed_total{reason="shutdown"}`.
+which emits `ydb_query_session_closed{reason="pool_graceful_shutdown"}`.
 The example then keeps the Tokio runtime alive for a bounded 250 ms cleanup
 grace, allowing detached `DeleteSession` calls to finish before process exit.
 
@@ -91,23 +91,33 @@ additional paths are parsed without caching. gRPC status keys use a closed enum
 and YDB query status keys use static strings, so no process-global string
 interner is needed.
 
+SDK registrations and custom backends use OTel-style dot-names such as
+`ydb.client.retry.duration`. `metrics-exporter-prometheus` renders the same
+instruments with underscores (`ydb_client_retry_duration`) and translates
+`operation.name`, `query.operation`, `ydb.query.session.pool.name`, and
+`ydb.query.session.state` to `operation_name`, `query_operation`,
+`ydb_query_session_pool_name`, and `ydb_query_session_state`. The builder does
+not enable recommended naming, so it adds no automatic `_total`, `_seconds`,
+or `_bytes` suffixes.
+
 Duration histograms are exported with custom buckets
 (`PrometheusBuilder::set_buckets_for_metric`): all SDK durations are recorded
-in **seconds**. New series use the `_seconds` suffix; the two existing
-row-query-time histograms keep their names. The shared buckets span
-0.0005–60 s. Result rows are exact counts; result bytes are approximate u64
-counts. Both share the `RESULT_SIZE_BUCKETS` list. Histograms render as
-`<name>_bucket/_sum/_count`; the Grafana queries use `histogram_quantile`.
+in **seconds**. The `.duration` and `.create_time` suffix matchers select the
+canonical SDK names before exposition. The shared buckets span 0.0005–60 s.
+Result rows are exact counts; result bytes are approximate u64 counts. Both
+share the `RESULT_SIZE_BUCKETS` list and use explicit full-name matchers.
+Histograms render as `<name>_bucket/_sum/_count`; Grafana uses
+`histogram_quantile` over the translated names.
 
 By default, four independent scenario loops run with randomized 5 s – 3 min
 intervals. Pass a scenario number from the **#** column to run only that loop:
 
 | # | Scenario | What it does | Metric series it moves |
 |---|----------|--------------|------------------------|
-| 1 | `scenarios/query.rs` | Each tick picks one of: parameterized `query_row`, a failing query against a missing table, `retry_tx` commit (upsert + count), `retry_tx` explicit rollback, materialized result set + multi-result-set stream, DDL create/drop, `execute_script` + poll + `fetch_script_results`, `explain`, a named `query_row` (`.with_name(...)`), a named failing query | Client counters + `ydb_row_query_time_histogram`; `ydb_query_operations_total{operation,result}`, `ydb_query_operation_duration_seconds`, `ydb_query_result_rows/bytes`, `ydb_query_errors_total`, `ydb_query_transactions_total`, `ydb_query_transaction_duration_seconds`; named variants `ydb_query_named_*{query_name}`; session pool acquire/use; every RPC in `ydb_grpc_requests_total` |
-| 2 | `scenarios/session_pool.rs` | Builds a dedicated `metrics-example-burst` driver with `with_session_pool(limit=5, warm_up=2, item_usage_limit=10, idle_ttl=30s)`. Ten streams hold five leases and queue five callers for 20 s, then ten parallel `query_row`s run and the populated pool stays idle for 20 s | `ydb_session_pool_sessions{state}`, `size_limit`, `pending_requests`, `acquire_total/seconds{result}`, `sessions_created_total`, `sessions_closed_total{reason}` (idle_ttl/usage_limit over time, shutdown at drop), `session_create_seconds`, `session_use_seconds` |
-| 3 | `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 application messages (batched into gRPC envelopes), consumes them with commit (deadline-bounded), drops everything | `ydb_new_topic_client_counter`, `ydb_grpc_stream_messages_total{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_requests_total` |
-| 4 | `scenarios/reconnect.rs` | Warms up the shared session pool, builds a fresh driver and swaps it into the shared slot, then waits 20 s for old-driver cleanup and several scrapes (no public `stop()` on `Client`) | `ydb_new_client_counter`, `ydb_grpc_connections{state="connecting"\|"active"}`, `ydb_grpc_connection_establish_seconds{result="ok"}`, discovery RPCs, `sessions_closed_total{reason="shutdown"}` on the old driver |
+| 1 | `scenarios/query.rs` | Each tick picks one of: parameterized `query_row`, a failing query against a missing table, `retry_tx` commit (upsert + count), `retry_tx` explicit rollback, materialized result set + multi-result-set stream, DDL create/drop, `execute_script` + poll + `fetch_script_results`, `explain`, a named `query_row` (`.with_name(...)`), a named failing query | Client counters + `ydb_client_retry_duration`; `ydb_query_operation_completed{operation_name,query_operation,result}`, `ydb_query_operation_duration`, `ydb_query_operation_result_rows/bytes`, `ydb_query_operation_failed`, `ydb_query_transaction_completed`; named variants `ydb_query_named_*{query_name}`; session pool acquire/use; every RPC in `ydb_grpc_client_requests` |
+| 2 | `scenarios/session_pool.rs` | Builds a dedicated `metrics-example-burst` driver with `with_session_pool(limit=5, warm_up=2, item_usage_limit=10, idle_ttl=30s)`. Ten streams hold five leases and queue five callers for 20 s, then ten parallel `query_row`s run and the populated pool stays idle for 20 s | `ydb_query_session_count{ydb_query_session_state}`, `ydb_query_session_creating`, `ydb_query_session_max`, `ydb_query_session_acquire_pending`, `ydb_query_session_acquire_completed/_duration{result}`, `ydb_query_session_created`, `ydb_query_session_closed{reason}` (`pool_idle_timeout`, graceful shutdown), `ydb_query_session_retired{reason="usage_limit"}`, `ydb_query_session_create_time`, `ydb_query_session_use_duration` |
+| 3 | `scenarios/topic.rs` | Creates a directory + topic with a consumer, produces 5 application messages (batched into gRPC envelopes), consumes them with commit (deadline-bounded), drops everything | `ydb_client_topic_created`, `ydb_grpc_client_stream_messages{direction="sent"\|"received"}` on `StreamRead`/`StreamWrite`, topic/scheme RPCs in `ydb_grpc_client_requests` |
+| 4 | `scenarios/reconnect.rs` | Warms up the shared session pool, builds a fresh driver and swaps it into the shared slot, then waits 20 s for old-driver cleanup and several scrapes (no public `stop()` on `Client`) | `ydb_client_driver_created`, `ydb_grpc_client_connections{state="connecting"\|"active"}`, `ydb_grpc_client_connection_establish_duration{result="ok"}`, discovery RPCs, `ydb_query_session_closed{reason="pool_graceful_shutdown"}` on the old driver |
 
 ### Query subscenarios
 
@@ -130,13 +140,14 @@ subscenario at randomized intervals.
 
 The failing-query tick is a useful teaching point: the gRPC RPC succeeds
 (`grpc_code="ok"`), so only the query-service series move —
-`operations_total{result="error"}` and `errors_total{status_code=...}`.
+`ydb_query_operation_completed{result="error"}` and
+`ydb_query_operation_failed{status_code=...}`.
 `explain` uses an implicit session without acquiring a pooled session, so its
 operation and duration series move without pool acquire/use observations.
 
 ### Reading stream, connection, and graph series
 
-`ydb_grpc_stream_messages_total` counts physical gRPC messages, not application
+`ydb_grpc_client_stream_messages` counts physical gRPC messages, not application
 messages. Topic initialization and each write batch are separate wire envelopes,
 so five application messages can produce only two `StreamWrite` sent increments
 (init + one batch). `StreamRead` batches likewise need not match application
@@ -162,10 +173,11 @@ boundary, and VictoriaMetrics may mark the old series stale; these gaps are not
 missed intermediate scrapes. Use raw counters or `increase()` when diagnosing
 individual increments rather than treating warmup/restart gaps as data loss.
 
-`ydb_query_transaction_retries_total{transaction_name,status_code}` stays at zero under normal
+`ydb_query_transaction_retry_started{transaction_name,status_code}` stays at zero under normal
 conditions — nothing retryable happens against a healthy local YDB. Stop the
 YDB container mid-run (`docker compose -f ydb/examples/metrics/docker-compose.yaml stop ydb`)
-to watch ABORTED / UNAVAILABLE retries, `errors_total`, and `grpc_errors_total`
+to watch ABORTED / UNAVAILABLE retries, `ydb_query_operation_failed`, and
+`ydb_grpc_client_errors`
 light up, then start it again to watch the SDK recover.
 
 ## Metric series covered
@@ -174,50 +186,80 @@ All series carry the static label `app="metrics-example"`. Their `driver_name`
 is `metrics-example` or `metrics-example-burst`, as described above. Label value
 sets are otherwise closed enums — dashboards must use these exact strings:
 
-- **Client:** `ydb_new_client_counter`, `ydb_new_table_client_counter`,
-  `ydb_new_query_client_counter`, `ydb_new_scheme_client_counter`,
-  `ydb_new_topic_client_counter`, `ydb_client_query_row_counter`,
-  `ydb_client_transaction_query_row_counter`,
-  `ydb_client_transaction_exec_counter`,
-  `ydb_client_transaction_commit_counter`,
-  `ydb_client_transaction_rollback_counter`,
-  `ydb_row_query_time_histogram` (seconds),
-  `ydb_transaction_row_query_time_histogram` (seconds).
-- **gRPC:** `ydb_grpc_requests_total{endpoint,service,method,grpc_code}`,
-  `ydb_grpc_request_duration_seconds{endpoint,service,method}`,
-  `ydb_grpc_errors_total{endpoint,grpc_code}`,
-  `ydb_grpc_stream_messages_total{endpoint,service,method,direction}`,
-  `ydb_grpc_connections{endpoint,state}`, `ydb_grpc_connection_establish_seconds{endpoint,result=ok|error}`.
-- **Session pool:** `ydb_session_pool_sessions{state=idle|active|creating}`,
-  `ydb_session_pool_size_limit`, `ydb_session_pool_pending_requests`,
-  `ydb_session_pool_acquire_total{result=ok|timeout|error|cancelled}`,
-  `ydb_session_pool_acquire_seconds{result}`,
-  `ydb_session_pool_session_create_seconds`,
-  `ydb_session_pool_sessions_created_total`,
-  `ydb_session_pool_sessions_closed_total{reason=idle_ttl|usage_limit|max_age|pool_full|bad_session|shutdown|keepalive_failed}`,
-  `ydb_session_pool_session_use_seconds`,
-  `ydb_session_pool_attach_stream_closed_total{reason=session_shutdown|node_shutdown|stream_closed|error}`.
+- **Client:** `ydb_client_driver_created`, `ydb_client_table_created`,
+  `ydb_client_query_created`, `ydb_client_scheme_created`,
+  `ydb_client_topic_created`, `ydb_client_query_row_calls`,
+  `ydb_client_transaction_query_row_calls`,
+  `ydb_client_transaction_exec_calls`,
+  `ydb_client_transaction_commit_calls`,
+  `ydb_client_transaction_rollback_calls`,
+  `ydb_client_retry_duration` (seconds),
+  `ydb_client_operation_duration` (seconds).
+- **gRPC:** `ydb_grpc_client_requests{endpoint,service,method,grpc_code}`,
+  `ydb_grpc_client_request_duration{endpoint,service,method}`,
+  `ydb_grpc_client_errors{endpoint,grpc_code}`,
+  `ydb_grpc_client_stream_messages{endpoint,service,method,direction}`,
+  `ydb_grpc_client_connections{endpoint,state}`, `ydb_grpc_client_connection_establish_duration{endpoint,result=ok|error}`.
+- **Session pool:** every series carries `ydb_query_session_pool_name`.
+  `ydb_query_session_count{ydb_query_session_state=idle|used}` is separate from
+  `ydb_query_session_creating`; the other series are
+  `ydb_query_session_max`, `ydb_query_session_acquire_pending`,
+  `ydb_query_session_acquire_completed{result=ok|timeout|error|cancelled}`,
+  `ydb_query_session_acquire_duration{result}`,
+  `ydb_query_session_create_time`, `ydb_query_session_created`, and
+  `ydb_query_session_use_duration`.
+  `ydb_query_session_closed{reason=pool_idle_timeout|bad_session|pool_graceful_shutdown|transport_error|session_shutdown|node_shutdown|attach_closed}`
+  contains canonical close events, while
+  `ydb_query_session_retired{reason=usage_limit|max_age|pool_full}` contains the
+  disjoint SDK-only retirement events.
+  `ydb_query_session_attach_stream_closed{reason=session_shutdown|node_shutdown|attach_closed|transport_error}`
+  reports listener termination rather than session closure itself. Terminal YDB
+  `BadSession`/`SessionExpired` statuses from AttachSession use `attach_closed`
+  for this listener event and `bad_session` for the session close, never
+  `transport_error` unless an actual transport error occurred. Other terminal
+  YDB statuses, including `SessionBusy` and `Overloaded`, use `attach_closed`
+  for both events rather than claiming a transport failure or introducing a new
+  reason value.
   Pool gauges are additive across pools sharing a recorder; dropping a pool
   subtracts only its own contribution. `cancelled` means the acquire future was
   dropped before completion. Aborting an attach listener during ordinary session
   cleanup does not emit an attach-stream closure.
-- **Query service:** `ydb_query_operations_total{transaction_name,operation=exec|query_row|query_result_set|query|execute_script|fetch_script_results|explain,result=ok|error}`,
-  `ydb_query_operation_duration_seconds{transaction_name,operation}`,
-  `ydb_query_result_rows{transaction_name,operation}`, `ydb_query_result_bytes{transaction_name,operation}` (emitted only for operations returning result data, not `execute_script` or `explain`),
-  `ydb_query_errors_total{transaction_name,operation,status_code}` (`CLIENT_ERROR` for client-side shape/conversion failures),
-  `ydb_query_transactions_total{transaction_name,result=commit|rollback|error}`,
-  `ydb_query_transaction_duration_seconds{transaction_name}`,
-  `ydb_query_transaction_retries_total{transaction_name,status_code}` (only when the next attempt starts).
+- **Query service:** common operation series carry both `operation_name` (the
+  RPC: `ExecuteQuery`, `ExecuteScript`, or `FetchScriptResults`) and
+  `query_operation` (the SDK helper: `exec`, `query_row`, `query_result_set`,
+  `query`, `execute_script`, `fetch_script_results`, or `explain`).
+  They are `ydb_query_operation_completed{transaction_name,operation_name,query_operation,result=ok|error}`,
+  `ydb_query_operation_duration{transaction_name,operation_name,query_operation}`,
+  `ydb_query_operation_result_rows{transaction_name,operation_name,query_operation}`,
+  `ydb_query_operation_result_bytes{transaction_name,operation_name,query_operation}`
+  (emitted only for operations returning result data, not `execute_script` or
+  `explain`), and
+  `ydb_query_operation_failed{transaction_name,operation_name,query_operation,status_code}`
+  (`CLIENT_ERROR` for client-side shape/conversion failures).
+  `ydb_query_transaction_completed{transaction_name,result=commit|rollback|error}`
+  and `ydb_query_transaction_retry_started{transaction_name,status_code}` retain
+  their terminal semantics; retries are counted only when the next attempt starts.
+  `ydb_client_retry_duration{operation_name="ExecuteQuery"}` measures non-tx row
+  retries, while the same metric with `operation_name="RetryTransaction"` and
+  `transaction_name` measures the whole `retry_tx` cycle.
+  `ydb_client_operation_duration{operation_name="ExecuteQuery"}` measures one
+  interactive transaction attempt. Both canonical client durations also carry
+  `database` and the discovery `endpoint`. Ordinary `query_row` records these
+  durations before `FromYdbRow`; `.optional()` records after its optional row
+  conversion, so that conversion time is included in the corresponding canonical
+  client duration.
   `RetryTxBuilder::with_name("transfer")` names the whole transaction; every nested
-  query inherits that value independently of its own query name. Calls outside a
-  named transaction use `transaction_name=""`, keeping one label set per metric
-  name for Prometheus compatibility.
+  query inherits that value independently of its own query name. Common and
+  named query and transaction series outside a named transaction use
+  `transaction_name=""`. The non-transaction canonical client retry duration
+  has no transaction label; its `operation_name` distinguishes it from the
+  transaction series.
   Stream outcomes, durations, and sizes are recorded once at close, failure, or
   drop; dropping an unclosed stream produces `CANCELLED`.
 - **Named queries** (only for calls carrying `.with_name("...")`, mirrored from
-  the common series): `ydb_query_named_operations_total{transaction_name,query_name,result}`,
-  `ydb_query_named_operation_duration_seconds{transaction_name,query_name}`,
-  `ydb_query_named_errors_total{transaction_name,query_name,status_code}`,
+  the common series): `ydb_query_named_operation_completed{transaction_name,query_name,result}`,
+  `ydb_query_named_operation_duration{transaction_name,query_name}`,
+  `ydb_query_named_operation_failed{transaction_name,query_name,status_code}`,
   `ydb_query_named_result_rows{transaction_name,query_name}`,
   `ydb_query_named_result_bytes{transaction_name,query_name}`. Use constants or a small, bounded
   set of generated names (for example, one per request handler), matching
@@ -240,17 +282,28 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   common-query series for each operation when that operation is first recorded inside
   the transaction.
 
+## Migrating existing queries and alerts
+
+The OTel alignment is a breaking metrics-contract change: old instruments are
+removed rather than emitted as aliases, and the semantic splits above are
+disjoint series. Update PromQL, alerts, and recording rules to the translated
+underscore-names and new label keys. In particular, replace the old session
+`active` state with `used`, query by `ydb_query_session_creating` separately,
+and do not combine the closed and retired reasons into one family. Historical
+samples already stored in a TSDB keep their old names; when temporarily joining
+old and new history, exclude the rollout overlap to avoid double counting.
+
 ## Known limitations
 
-- `ydb_grpc_errors_total` includes `grpc_code="cancelled"` when long-lived streams
+- `ydb_grpc_client_errors` includes `grpc_code="cancelled"` when long-lived streams
   are dropped during expected reconnects or shutdown. Exclude that code from
   alerts if such reconnects are normal for your workload.
-- `ydb_grpc_connections{state="idle"}` is **never emitted**: pool channels are
+- `ydb_grpc_client_connections{state="idle"}` is **never emitted**: pool channels are
   created with `connect_lazy`, so an idle live-socket state cannot be observed.
   The gauge tracks pool entries, not live sockets. Each initialized entry adds
   one to `state="active"`; dropping its pool or removing the entry after a
   successful discovery subtracts that contribution exactly once.
-- `ydb_session_pool_acquire_total{result="timeout|error"}` needs an
+- `ydb_query_session_acquire_completed{result="timeout|error"}` needs an
   overloaded or unavailable YDB; see the retry experiment above.
 
 ## Files

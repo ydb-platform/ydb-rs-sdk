@@ -2,7 +2,7 @@
 //! emission versus cached SDK counter handles.
 //!
 //! Both paths emit the same gRPC request counter series —
-//! `ydb_grpc_requests_total` with `driver_name + endpoint + service + method +
+//! `ydb.grpc.client.requests` with `driver_name + endpoint + service + method +
 //! grpc_code` labels — into the same minimal in-memory [`MetricsBackend`],
 //! round-robin over a growing number of unique service/method pairs.
 //!
@@ -36,7 +36,7 @@ use std::time::Duration;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use ydb::{Counter, Gauge, Histogram, MetricDescription, MetricLabel, MetricUnit, MetricsBackend};
 
-const METRIC_NAME: &str = "ydb_grpc_requests_total";
+const METRIC_NAME: &str = "ydb.grpc.client.requests";
 const DRIVER_NAME: &str = "bench";
 const ENDPOINT: &str = "bench:2135";
 const SERVICE: &str = "ydb.bench.v1.BenchService";

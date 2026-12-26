@@ -3,25 +3,25 @@
 //!
 //! Each tick runs the selected subscenario or picks one at random. The comments
 //! map every operation to the metric series it moves:
-//! - `ydb_client_query_row_counter`, `ydb_client_transaction_*_counter`,
-//!   `ydb_row_query_time_histogram` (seconds), `ydb_transaction_row_query_time_histogram`;
-//! - query service: `ydb_query_operations_total{transaction_name,operation,result}`,
-//!   `ydb_query_operation_duration_seconds{transaction_name,operation}` (seconds),
-//!   `ydb_query_result_rows` / `ydb_query_result_bytes{transaction_name,operation}` (u64),
-//!   `ydb_query_errors_total{transaction_name,operation,status_code}`,
-//!   `ydb_query_transactions_total{transaction_name,result}`,
-//!   `ydb_query_transaction_duration_seconds{transaction_name}`,
-//!   `ydb_query_transaction_retries_total{transaction_name,status_code}`;
+//! - `ydb_client_query_row_calls`, `ydb_client_transaction_*_calls`,
+//!   `ydb_client_retry_duration` (seconds), `ydb_client_operation_duration`;
+//! - query service: `ydb_query_operation_completed{transaction_name,operation_name,query_operation,result}`,
+//!   `ydb_query_operation_duration{transaction_name,operation_name,query_operation}` (seconds),
+//!   `ydb_query_operation_result_rows` / `ydb_query_operation_result_bytes{transaction_name,operation_name,query_operation}` (u64),
+//!   `ydb_query_operation_failed{transaction_name,operation_name,query_operation,status_code}`,
+//!   `ydb_query_transaction_completed{transaction_name,result}`,
+//!   `ydb_client_retry_duration{transaction_name}`,
+//!   `ydb_query_transaction_retry_started{transaction_name,status_code}`;
 //! - named queries (`.with_name(...)`): the same outcomes mirrored into
-//!   `ydb_query_named_operations_total{query_name,result}`,
-//!   `ydb_query_named_operation_duration_seconds{query_name}`,
-//!   `ydb_query_named_errors_total{query_name,status_code}`,
+//!   `ydb_query_named_operation_completed{query_name,result}`,
+//!   `ydb_query_named_operation_duration{query_name}`,
+//!   `ydb_query_named_operation_failed{query_name,status_code}`,
 //!   `ydb_query_named_result_rows` / `ydb_query_named_result_bytes{query_name}`;
-//! - session pool on the implicit-session path: `ydb_session_pool_acquire_*`,
-//!   `ydb_session_pool_session_use_seconds`;
-//! - gRPC: every RPC lands in `ydb_grpc_requests_total{endpoint,service,method,grpc_code}`
+//! - session pool on the implicit-session path: `ydb_query_session_acquire_*`,
+//!   `ydb_query_session_use_duration`;
+//! - gRPC: every RPC lands in `ydb_grpc_client_requests{endpoint,service,method,grpc_code}`
 //!   (+ duration histogram), the query stream adds
-//!   `ydb_grpc_stream_messages_total{direction="received"}`.
+//!   `ydb_grpc_client_stream_messages{direction="received"}`.
 
 use std::time::Duration;
 
@@ -140,9 +140,9 @@ async fn ensure_table(client: &ydb::Client) -> YdbResult<()> {
 
 /// One-shot parameterized `query_row`.
 ///
-/// Moves: `ydb_client_query_row_counter`,
-/// `ydb_query_operations_total{operation="query_row",result="ok"}`, the
-/// operation duration/rows/bytes histograms, `ydb_row_query_time_histogram`,
+/// Moves: `ydb_client_query_row_calls`,
+/// `ydb_query_operation_completed{query_operation="query_row",result="ok"}`, the
+/// operation duration/rows/bytes histograms, `ydb_client_retry_duration`,
 /// session pool acquire/use series.
 async fn query_row_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();
@@ -156,7 +156,7 @@ async fn query_row_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// Explain the example query without executing it.
 ///
-/// Moves `ydb_query_operations_total{operation="explain",result="ok"}` and its
+/// Moves `ydb_query_operation_completed{query_operation="explain",result="ok"}` and its
 /// duration histogram. Explain has no result rows/bytes observations.
 async fn explain_tick(client: &ydb::Client) -> YdbResult<()> {
     let qc = client.query_client();
@@ -172,10 +172,10 @@ async fn explain_tick(client: &ydb::Client) -> YdbResult<()> {
 /// A syntactically valid query against a missing table.
 ///
 /// Teaching point: the gRPC RPC itself succeeds (`grpc_code="ok"` in
-/// `ydb_grpc_requests_total`) — the failure is application-level, so the
+/// `ydb_grpc_client_requests`) — the failure is application-level, so the
 /// query-service series move instead:
-/// `ydb_query_operations_total{operation="query_row",result="error"}` and
-/// `ydb_query_errors_total{operation="query_row",status_code=...}`.
+/// `ydb_query_operation_completed{query_operation="query_row",result="error"}` and
+/// `ydb_query_operation_failed{query_operation="query_row",status_code=...}`.
 async fn failing_query_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();
     match qc
@@ -195,13 +195,13 @@ async fn failing_query_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// `retry_tx` that upserts and reads back: Ok from the callback commits.
 ///
-/// Moves: `ydb_client_transaction_exec_counter`,
-/// `ydb_client_transaction_query_row_counter`,
-/// `ydb_client_transaction_commit_counter`,
-/// `ydb_query_transactions_total{result="commit",transaction_name="transfer"}`,
-/// `ydb_query_transaction_duration_seconds{transaction_name="transfer"}`,
-/// `ydb_query_named_operations_total{transaction_name="transfer",query_name="debit_account"}`,
-/// `ydb_transaction_row_query_time_histogram`.
+/// Moves: `ydb_client_transaction_exec_calls`,
+/// `ydb_client_transaction_query_row_calls`,
+/// `ydb_client_transaction_commit_calls`,
+/// `ydb_query_transaction_completed{result="commit",transaction_name="transfer"}`,
+/// `ydb_client_retry_duration{transaction_name="transfer"}`,
+/// `ydb_query_named_operation_completed{transaction_name="transfer",query_name="debit_account"}`,
+/// `ydb_client_operation_duration`.
 async fn retry_tx_commit_tick(client: &ydb::Client) -> YdbResult<()> {
     let qc = client.query_client();
     let count: u64 = qc
@@ -225,8 +225,8 @@ async fn retry_tx_commit_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// `retry_tx` that rolls the transaction back explicitly.
 ///
-/// Moves: `ydb_query_transactions_total{result="rollback"}` (or `"error"` if
-/// the rollback itself fails). `ydb_query_transaction_retries_total{status_code}`
+/// Moves: `ydb_query_transaction_completed{result="rollback"}` (or `"error"` if
+/// the rollback itself fails). `ydb_query_transaction_retry_started{status_code}`
 /// stays zero here — nothing retryable happens; to see retries, stop the local
 /// YDB mid-run so the SDK observes ABORTED/UNAVAILABLE statuses.
 async fn retry_tx_rollback_tick(client: &ydb::Client) -> YdbResult<()> {
@@ -244,9 +244,9 @@ async fn retry_tx_rollback_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// Materialized multi-row result set plus a multi-result-set stream.
 ///
-/// Moves: `ydb_query_operations_total{operation="query_result_set"|"query"}`,
-/// accumulated `ydb_query_result_rows` / `ydb_query_result_bytes`, and
-/// `ydb_grpc_stream_messages_total{direction="received"}` on the query-stream
+/// Moves: `ydb_query_operation_completed{query_operation="query_result_set"|"query"}`,
+/// accumulated `ydb_query_operation_result_rows` / `ydb_query_operation_result_bytes`, and
+/// `ydb_grpc_client_stream_messages{direction="received"}` on the query-stream
 /// RPC (each received part is one stream message).
 async fn stream_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();
@@ -275,7 +275,7 @@ async fn stream_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// DDL round trip through `exec`.
 ///
-/// Moves: `ydb_query_operations_total{operation="exec",result="ok"}` plus the
+/// Moves: `ydb_query_operation_completed{query_operation="exec",result="ok"}` plus the
 /// operation duration histogram.
 async fn exec_ddl_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();
@@ -290,10 +290,10 @@ async fn exec_ddl_tick(client: &ydb::Client) -> YdbResult<()> {
 /// Named one-shot `query_row`: the `.with_name(...)` constant mirrors the
 /// outcome into the named series alongside the common ones.
 ///
-/// Moves: `ydb_query_named_operations_total{query_name="example_get_value",result="ok"}`,
-/// `ydb_query_named_operation_duration_seconds{query_name="example_get_value"}`,
+/// Moves: `ydb_query_named_operation_completed{query_name="example_get_value",result="ok"}`,
+/// `ydb_query_named_operation_duration{query_name="example_get_value"}`,
 /// `ydb_query_named_result_rows` / `ydb_query_named_result_bytes{query_name="example_get_value"}`,
-/// plus the common `ydb_query_operations_total{operation="query_row"}` series.
+/// plus the common `ydb_query_operation_completed{query_operation="query_row"}` series.
 async fn named_query_row_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();
     let mut row = qc
@@ -307,8 +307,8 @@ async fn named_query_row_tick(client: &ydb::Client) -> YdbResult<()> {
 
 /// Named failing query: a missing table under a constant name.
 ///
-/// Moves: `ydb_query_named_operations_total{query_name="example_missing_table",result="error"}`
-/// and `ydb_query_named_errors_total{query_name="example_missing_table",status_code=...}`
+/// Moves: `ydb_query_named_operation_completed{query_name="example_missing_table",result="error"}`
+/// and `ydb_query_named_operation_failed{query_name="example_missing_table",status_code=...}`
 /// (plus the common error series).
 async fn named_failing_query_tick(client: &ydb::Client) -> YdbResult<()> {
     let mut qc = client.query_client();

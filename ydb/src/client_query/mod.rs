@@ -469,7 +469,7 @@ impl QueryClient {
             ))
             .await;
 
-        // The whole retry_tx call is one `ydb_query_transactions_total` observation:
+        // The whole retry_tx call is one `ydb.query.transaction.completed` observation:
         // wall time across all attempts, outcome classification from the final state.
         let elapsed = start.elapsed();
         match result {
@@ -1110,13 +1110,10 @@ mod unit_tests {
         result.expect("transaction must commit");
 
         assert_eq!(
-            test.counter_value_with_label("ydb_query_transactions_total", "result", "commit"),
+            test.counter_value_with_label("ydb.query.transaction.completed", "result", "commit"),
             1
         );
-        assert_eq!(
-            test.histogram_count("ydb_query_transaction_duration_seconds"),
-            1
-        );
+        assert_eq!(test.histogram_count("ydb.client.retry.duration"), 1);
     }
 
     #[tokio::test]
@@ -1136,13 +1133,10 @@ mod unit_tests {
         result.expect("transaction must roll back");
 
         assert_eq!(
-            test.counter_value_with_label("ydb_query_transactions_total", "result", "rollback"),
+            test.counter_value_with_label("ydb.query.transaction.completed", "result", "rollback"),
             1
         );
-        assert_eq!(
-            test.histogram_count("ydb_query_transaction_duration_seconds"),
-            1
-        );
+        assert_eq!(test.histogram_count("ydb.client.retry.duration"), 1);
     }
 
     #[tokio::test]
@@ -1166,22 +1160,19 @@ mod unit_tests {
 
         assert!(result.is_err());
         assert_eq!(
-            test.counter_value_with_label("ydb_query_transactions_total", "result", "error"),
+            test.counter_value_with_label("ydb.query.transaction.completed", "result", "error"),
             1
         );
         assert_eq!(
             test.counter_value_with_label(
-                "ydb_query_transaction_retries_total",
+                "ydb.query.transaction.retry.started",
                 "status_code",
                 "ABORTED"
             ),
             0,
             "a retryable error without a following attempt is not a retry"
         );
-        assert_eq!(
-            test.histogram_count("ydb_query_transaction_duration_seconds"),
-            1
-        );
+        assert_eq!(test.histogram_count("ydb.client.retry.duration"), 1);
     }
 
     #[tokio::test]
@@ -1197,24 +1188,25 @@ mod unit_tests {
         // (The transport-to-UNAVAILABLE mapping itself is unit-tested in
         // client_metrics.)
         assert_eq!(
-            test.counter_value_with_label("ydb_query_operations_total", "operation", "exec"),
+            test.counter_value_with_label(
+                "ydb.query.operation.completed",
+                "query.operation",
+                "exec"
+            ),
             1
         );
-        assert_eq!(
-            test.histogram_count("ydb_query_operation_duration_seconds"),
-            1
-        );
+        assert_eq!(test.histogram_count("ydb.query.operation.duration"), 1);
         if result.is_ok() {
             assert_eq!(
-                test.counter_value_with_label("ydb_query_operations_total", "result", "ok"),
+                test.counter_value_with_label("ydb.query.operation.completed", "result", "ok"),
                 1
             );
         } else {
             assert_eq!(
-                test.counter_value_with_label("ydb_query_operations_total", "result", "error"),
+                test.counter_value_with_label("ydb.query.operation.completed", "result", "error"),
                 1
             );
-            assert_eq!(test.counter_value("ydb_query_errors_total"), 1);
+            assert_eq!(test.counter_value("ydb.query.operation.failed"), 1);
         }
     }
 
@@ -1241,29 +1233,30 @@ mod unit_tests {
         // Dropping the stream aborts it and must flush the accumulated sizes
         // exactly once (zero here: no result sets were drained).
         assert_eq!(
-            test.histogram_observations("ydb_query_result_rows"),
+            test.histogram_observations("ydb.query.operation.result.rows"),
             vec![0.0]
         );
         assert_eq!(
-            test.histogram_observations("ydb_query_result_bytes"),
+            test.histogram_observations("ydb.query.operation.result.bytes"),
             vec![0.0]
         );
         assert_eq!(
-            test.counter_value_with_label("ydb_query_operations_total", "operation", "query"),
+            test.counter_value_with_label(
+                "ydb.query.operation.completed",
+                "query.operation",
+                "query"
+            ),
             1
         );
         assert_eq!(
-            test.counter_value_with_label("ydb_query_operations_total", "result", "error"),
+            test.counter_value_with_label("ydb.query.operation.completed", "result", "error"),
             1
         );
         assert_eq!(
-            test.counter_value_with_label("ydb_query_errors_total", "status_code", "CANCELLED"),
+            test.counter_value_with_label("ydb.query.operation.failed", "status_code", "CANCELLED"),
             1
         );
-        assert_eq!(
-            test.histogram_count("ydb_query_operation_duration_seconds"),
-            1
-        );
+        assert_eq!(test.histogram_count("ydb.query.operation.duration"), 1);
     }
 
     #[tokio::test]
@@ -1296,27 +1289,28 @@ mod unit_tests {
         // `close` consumes the stream, so its Drop runs here as well. The terminal
         // guard must prevent a second operation/error/duration/size observation.
         assert_eq!(
-            test.counter_value_with_label("ydb_query_operations_total", "operation", "query"),
+            test.counter_value_with_label(
+                "ydb.query.operation.completed",
+                "query.operation",
+                "query"
+            ),
             1
         );
         assert_eq!(
-            test.counter_value_with_label("ydb_query_operations_total", "result", "error"),
+            test.counter_value_with_label("ydb.query.operation.completed", "result", "error"),
             1
         );
         assert_eq!(
-            test.counter_value_with_label("ydb_query_errors_total", "status_code", "ABORTED"),
+            test.counter_value_with_label("ydb.query.operation.failed", "status_code", "ABORTED"),
             1
         );
+        assert_eq!(test.histogram_count("ydb.query.operation.duration"), 1);
         assert_eq!(
-            test.histogram_count("ydb_query_operation_duration_seconds"),
-            1
-        );
-        assert_eq!(
-            test.histogram_observations("ydb_query_result_rows"),
+            test.histogram_observations("ydb.query.operation.result.rows"),
             vec![0.0]
         );
         assert_eq!(
-            test.histogram_observations("ydb_query_result_bytes"),
+            test.histogram_observations("ydb.query.operation.result.bytes"),
             vec![0.0]
         );
     }

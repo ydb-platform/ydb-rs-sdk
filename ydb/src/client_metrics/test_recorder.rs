@@ -342,7 +342,7 @@ impl TestRecorder {
 
     /// Sum of active gRPC connection gauges across all endpoints.
     pub fn active_grpc_connections(&self) -> f64 {
-        self.gauge_value_with_label("ydb_grpc_connections", "state", "active")
+        self.gauge_value_with_label("ydb.grpc.client.connections", "state", "active")
     }
 
     /// Label value of the most recently recorded series of `name`.
@@ -378,7 +378,7 @@ impl TestRecorder {
         delta: f64,
     ) {
         self.change_gauge_key(
-            "ydb_grpc_connections",
+            "ydb.grpc.client.connections",
             &[("endpoint", endpoint.as_ref()), ("state", state.as_label())],
             delta,
         );
@@ -386,7 +386,7 @@ impl TestRecorder {
 
     fn grpc_connection_establish(&self, endpoint: &Arc<str>, ok: bool, duration: Duration) {
         self.record_observation(
-            "ydb_grpc_connection_establish_seconds",
+            "ydb.grpc.client.connection.establish.duration",
             &[
                 ("endpoint", endpoint.as_ref()),
                 ("result", if ok { "ok" } else { "error" }),
@@ -404,7 +404,7 @@ impl TestRecorder {
         duration: Duration,
     ) {
         self.increment_counter_key(
-            "ydb_grpc_requests_total",
+            "ydb.grpc.client.requests",
             &[
                 ("endpoint", endpoint.as_ref()),
                 ("service", service.as_ref()),
@@ -414,7 +414,7 @@ impl TestRecorder {
             1,
         );
         self.record_observation(
-            "ydb_grpc_request_duration_seconds",
+            "ydb.grpc.client.request.duration",
             &[
                 ("endpoint", endpoint.as_ref()),
                 ("service", service.as_ref()),
@@ -424,7 +424,7 @@ impl TestRecorder {
         );
         if grpc_code != GrpcCode::Ok {
             self.increment_counter_key(
-                "ydb_grpc_errors_total",
+                "ydb.grpc.client.errors",
                 &[
                     ("endpoint", endpoint.as_ref()),
                     ("grpc_code", grpc_code.as_label()),
@@ -442,7 +442,7 @@ impl TestRecorder {
         direction: crate::client_metrics::StreamDirection,
     ) {
         self.increment_counter_key(
-            "ydb_grpc_stream_messages_total",
+            "ydb.grpc.client.stream.messages",
             &[
                 ("endpoint", endpoint.as_ref()),
                 ("service", service.as_ref()),
@@ -589,27 +589,23 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         current: crate::client_metrics::SessionPoolGaugeSnapshot,
     ) {
         self.change_gauge_key(
-            "ydb_session_pool_sessions",
-            &[("state", "idle")],
+            "ydb.query.session.count",
+            &[("ydb.query.session.state", "idle")],
             current.idle - previous.idle,
         );
         self.change_gauge_key(
-            "ydb_session_pool_sessions",
-            &[("state", "active")],
+            "ydb.query.session.count",
+            &[("ydb.query.session.state", "used")],
             current.active - previous.active,
         );
         self.change_gauge_key(
-            "ydb_session_pool_sessions",
-            &[("state", "creating")],
+            "ydb.query.session.creating",
+            &[],
             current.creating - previous.creating,
         );
+        self.change_gauge_key("ydb.query.session.max", &[], current.limit - previous.limit);
         self.change_gauge_key(
-            "ydb_session_pool_size_limit",
-            &[],
-            current.limit - previous.limit,
-        );
-        self.change_gauge_key(
-            "ydb_session_pool_pending_requests",
+            "ydb.query.session.acquire.pending",
             &[],
             current.pending - previous.pending,
         );
@@ -621,40 +617,32 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         duration: Duration,
     ) {
         self.increment_counter_key(
-            "ydb_session_pool_acquire_total",
+            "ydb.query.session.acquire.completed",
             &[("result", result.as_label())],
             1,
         );
         self.record_observation(
-            "ydb_session_pool_acquire_seconds",
+            "ydb.query.session.acquire.duration",
             &[("result", result.as_label())],
             duration.as_secs_f64(),
         );
     }
 
     fn session_pool_session_create(&self, duration: Duration) {
-        self.record_observation(
-            "ydb_session_pool_session_create_seconds",
-            &[],
-            duration.as_secs_f64(),
-        );
+        self.record_observation("ydb.query.session.create_time", &[], duration.as_secs_f64());
     }
 
     fn session_pool_session_created(&self) {
-        self.increment_counter_key("ydb_session_pool_sessions_created_total", &[], 1);
+        self.increment_counter_key("ydb.query.session.created", &[], 1);
     }
 
     fn session_pool_session_closed(&self, reason: crate::client_metrics::SessionPoolCloseReason) {
-        self.increment_counter_key(
-            "ydb_session_pool_sessions_closed_total",
-            &[("reason", reason.as_label())],
-            1,
-        );
+        self.increment_counter_key(reason.metric_name(), &[("reason", reason.as_label())], 1);
     }
 
     fn session_pool_session_use(&self, duration: Duration) {
         self.record_observation(
-            "ydb_session_pool_session_use_seconds",
+            "ydb.query.session.use.duration",
             &[],
             duration.as_secs_f64(),
         );
@@ -665,7 +653,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         reason: crate::client_metrics::SessionPoolAttachStreamCloseReason,
     ) {
         self.increment_counter_key(
-            "ydb_session_pool_attach_stream_closed_total",
+            "ydb.query.session.attach_stream.closed",
             &[("reason", reason.as_label())],
             1,
         );

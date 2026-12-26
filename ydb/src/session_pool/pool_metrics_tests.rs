@@ -25,16 +25,21 @@ fn bench_pool(settings: SessionPoolSettings) -> (SessionPool, Arc<TestRecorder>)
 }
 
 fn gauge(recorder: &TestRecorder, name: &str, state: &str) -> f64 {
-    recorder.gauge_value_with_label(name, "state", state)
+    recorder.gauge_value_with_label(name, "ydb.query.session.state", state)
 }
 
 fn close_count(recorder: &TestRecorder, reason: &str) -> u64 {
-    recorder.counter_value_with_label("ydb_session_pool_sessions_closed_total", "reason", reason)
+    let name = if matches!(reason, "usage_limit" | "max_age" | "pool_full") {
+        "ydb.query.session.retired"
+    } else {
+        "ydb.query.session.closed"
+    };
+    recorder.counter_value_with_label(name, "reason", reason)
 }
 
 async fn wait_for_pending(recorder: &TestRecorder) {
     tokio::time::timeout(Duration::from_secs(2), async {
-        while recorder.gauge_value("ydb_session_pool_pending_requests") != 1.0 {
+        while recorder.gauge_value("ydb.query.session.acquire.pending") != 1.0 {
             tokio::task::yield_now().await;
         }
     })
@@ -43,7 +48,7 @@ async fn wait_for_pending(recorder: &TestRecorder) {
 }
 
 fn assert_pending_refresh_is_idempotent(recorder: &TestRecorder) {
-    let observations = recorder.gauge_observations("ydb_session_pool_pending_requests");
+    let observations = recorder.gauge_observations("ydb.query.session.acquire.pending");
     let tail = observations
         .get(observations.len().saturating_sub(3)..)
         .expect("pending wait and two final refreshes must be recorded");
@@ -71,7 +76,7 @@ impl Ledger {
         match reason {
             "pool_full" => self.closed_pool_full,
             "bad_session" => self.closed_bad,
-            "shutdown" => self.closed_shutdown,
+            "pool_graceful_shutdown" => self.closed_shutdown,
             _ => 0,
         }
     }
@@ -80,32 +85,32 @@ impl Ledger {
 /// Assert the recorded metrics match the operation ledger.
 fn assert_matches_ledger(recorder: &TestRecorder, ledger: &Ledger, limit: usize) {
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "idle"),
+        gauge(recorder, "ydb.query.session.count", "idle"),
         ledger.idle,
         "idle gauge must match the operation ledger"
     );
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "active"),
+        gauge(recorder, "ydb.query.session.count", "used"),
         ledger.active,
         "active gauge must match the operation ledger"
     );
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "creating"),
+        recorder.gauge_value("ydb.query.session.creating"),
         0.0,
         "creating gauge must be zero between operations"
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0,
         "pending gauge must be zero: the ledger allows no concurrent waiters"
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_size_limit"),
+        recorder.gauge_value("ydb.query.session.max"),
         limit as f64,
         "size limit gauge must match the configured limit"
     );
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_sessions_created_total"),
+        recorder.counter_value("ydb.query.session.created"),
         ledger.created,
         "created sessions must exactly match the operation ledger"
     );
@@ -117,9 +122,14 @@ fn assert_matches_ledger(recorder: &TestRecorder, ledger: &Ledger, limit: usize)
         );
     }
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_sessions_closed_total"),
-        ledger.closed_pool_full + ledger.closed_bad + ledger.closed_shutdown,
-        "total closes must exactly match the independent close-reason ledger"
+        recorder.counter_value("ydb.query.session.closed"),
+        ledger.closed_bad + ledger.closed_shutdown,
+        "canonical closes must exactly match the independent close-reason ledger"
+    );
+    assert_eq!(
+        recorder.counter_value("ydb.query.session.retired"),
+        ledger.closed_pool_full,
+        "retired sessions must exactly match the independent close-reason ledger"
     );
 }
 
@@ -127,22 +137,22 @@ fn assert_matches_ledger(recorder: &TestRecorder, ledger: &Ledger, limit: usize)
 fn assert_gauges_match_stats(pool: &SessionPool, recorder: &TestRecorder) {
     let stats = pool.stats();
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "idle"),
+        gauge(recorder, "ydb.query.session.count", "idle"),
         stats.idle as f64,
         "idle gauge must match stats().idle"
     );
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "active"),
+        gauge(recorder, "ydb.query.session.count", "used"),
         stats.in_use as f64,
         "active gauge must match stats().in_use"
     );
     assert_eq!(
-        gauge(recorder, "ydb_session_pool_sessions", "creating"),
+        recorder.gauge_value("ydb.query.session.creating"),
         stats.create_in_progress as f64,
         "creating gauge must match stats().create_in_progress"
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_size_limit"),
+        recorder.gauge_value("ydb.query.session.max"),
         stats.limit as f64,
         "size limit gauge must match the configured limit"
     );
@@ -151,7 +161,7 @@ fn assert_gauges_match_stats(pool: &SessionPool, recorder: &TestRecorder) {
 #[test]
 fn pool_creation_emits_limit_gauge() {
     let (pool, recorder) = bench_pool(SessionPoolSettings::new().with_limit(7));
-    assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 7.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.max"), 7.0);
     assert_gauges_match_stats(&pool, &recorder);
 }
 
@@ -224,14 +234,14 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
     assert_matches_ledger(&recorder, &ledger, limit);
     assert_gauges_match_stats(&pool, &recorder);
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0,
         "no acquirer may stay pending after the sequence"
     );
 
     // Every acquire attempt in the sequence was successful.
     assert_eq!(
-        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "ok"),
+        recorder.counter_value_with_label("ydb.query.session.acquire.completed", "result", "ok"),
         acquire_calls,
         "acquire counter must cover all attempts"
     );
@@ -239,10 +249,10 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
     ledger.closed_shutdown += ledger.idle as u64;
     ledger.idle = 0.0;
     drop(pool);
-    assert_eq!(recorder.gauge_value("ydb_session_pool_sessions"), 0.0);
-    assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 0.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.count"), 0.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.max"), 0.0);
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_sessions_created_total"),
+        recorder.counter_value("ydb.query.session.created"),
         ledger.created,
         "pool teardown must preserve the exact created count"
     );
@@ -250,9 +260,10 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
         assert_eq!(close_count(&recorder, reason), ledger.closed(reason));
     }
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_sessions_closed_total"),
+        recorder.counter_value("ydb.query.session.closed")
+            + recorder.counter_value("ydb.query.session.retired"),
         ledger.created,
-        "pool teardown must close every independently counted created session"
+        "pool teardown must account for every independently counted created session"
     );
 }
 
@@ -269,13 +280,13 @@ async fn acquire_timeout_counts_timeout_and_clears_pending() {
         .await
         .expect("first acquire on empty pool must succeed");
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0,
         "immediate acquire must not stay pending"
     );
     assert!(
         recorder
-            .gauge_observations("ydb_session_pool_pending_requests")
+            .gauge_observations("ydb.query.session.acquire.pending")
             .iter()
             .all(|value| *value == 0.0),
         "a fast-path acquire must never increment pending"
@@ -285,12 +296,16 @@ async fn acquire_timeout_counts_timeout_and_clears_pending() {
     assert!(result.is_err(), "acquire at capacity must time out");
 
     assert_eq!(
-        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "timeout"),
+        recorder.counter_value_with_label(
+            "ydb.query.session.acquire.completed",
+            "result",
+            "timeout"
+        ),
         1,
         "the timed-out acquire must be counted as timeout"
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0,
         "pending gauge must return to zero after the timeout"
     );
@@ -318,7 +333,7 @@ async fn pending_gauge_tracks_waiters_while_blocked() {
 
     wait_for_pending(&recorder).await;
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         1.0,
         "a blocked acquirer must be visible in the pending gauge"
     );
@@ -330,7 +345,7 @@ async fn pending_gauge_tracks_waiters_while_blocked() {
         .expect("waiter task must not panic")
         .expect("waiter must acquire after release");
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0,
         "pending gauge must return to zero after unblocking"
     );
@@ -353,7 +368,7 @@ async fn cancelled_acquire_records_cancelled_and_clears_pending() {
 
     wait_for_pending(&recorder).await;
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         1.0
     );
     waiter.abort();
@@ -361,16 +376,20 @@ async fn cancelled_acquire_records_cancelled_and_clears_pending() {
     assert!(error.is_cancelled());
 
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0
     );
     assert_eq!(
-        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "cancelled"),
+        recorder.counter_value_with_label(
+            "ydb.query.session.acquire.completed",
+            "result",
+            "cancelled"
+        ),
         1,
         "dropping the acquire future must record one cancelled outcome"
     );
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_acquire_total"),
+        recorder.counter_value("ydb.query.session.acquire.completed"),
         2,
         "successful and cancelled acquires must each be recorded exactly once"
     );
@@ -401,12 +420,12 @@ async fn closed_acquire_records_error_and_clears_pending() {
     assert!(error.to_string().contains("session pool closed"));
 
     assert_eq!(
-        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "error"),
+        recorder.counter_value_with_label("ydb.query.session.acquire.completed", "result", "error"),
         1,
         "a closed acquire must be recorded once as an error"
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0
     );
     assert_pending_refresh_is_idempotent(&recorder);
@@ -427,17 +446,14 @@ async fn create_failure_releases_permit_before_gauge_update() {
 
     let result = pool.acquire_explicit().await;
     assert!(result.is_err(), "injected create failure must surface");
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "active"), 0.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "used"), 0.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.creating"), 0.0);
     assert_eq!(
-        gauge(&recorder, "ydb_session_pool_sessions", "creating"),
-        0.0
-    );
-    assert_eq!(
-        recorder.counter_value_with_label("ydb_session_pool_acquire_total", "result", "error"),
+        recorder.counter_value_with_label("ydb.query.session.acquire.completed", "result", "error"),
         1
     );
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0
     );
     assert_gauges_match_stats(&pool, &recorder);
@@ -454,11 +470,11 @@ async fn session_creates_are_counted_and_measured() {
         .expect("create second session");
 
     assert_eq!(
-        recorder.counter_value("ydb_session_pool_sessions_created_total"),
+        recorder.counter_value("ydb.query.session.created"),
         2,
         "each created session must be counted"
     );
-    let observations = recorder.histogram_observations("ydb_session_pool_session_create_seconds");
+    let observations = recorder.histogram_observations("ydb.query.session.create_time");
     assert_eq!(
         observations.len(),
         2,
@@ -480,11 +496,7 @@ async fn close_reasons_are_recorded() {
     let lease = pool.acquire_explicit().await.expect("acquire");
     lease.return_to_pool();
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "usage_limit"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.retired", "reason", "usage_limit"),
         1,
         "session closed at the usage limit must be counted"
     );
@@ -499,20 +511,12 @@ async fn close_reasons_are_recorded() {
     tokio::time::sleep(Duration::from_millis(60)).await;
     lease.return_to_pool();
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "max_age"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.retired", "reason", "max_age"),
         1,
         "session closed at its lifetime limit must be counted as max_age"
     );
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "usage_limit"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.retired", "reason", "usage_limit"),
         0
     );
 
@@ -521,17 +525,13 @@ async fn close_reasons_are_recorded() {
     let lease = pool.acquire_explicit().await.expect("acquire");
     drop(lease);
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "bad_session"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.closed", "reason", "bad_session"),
         1,
         "abnormally dropped lease must count as bad session"
     );
     assert_gauges_match_stats(&pool, &recorder);
 
-    // idle_ttl: idle session closed on the next acquire attempt.
+    // pool_idle_timeout: idle session closed on the next acquire attempt.
     let (pool, recorder) = bench_pool(
         SessionPoolSettings::new()
             .with_limit(1)
@@ -543,28 +543,24 @@ async fn close_reasons_are_recorded() {
     let _replacement = pool.acquire_explicit().await.expect("replacement session");
     assert_eq!(
         recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
+            "ydb.query.session.closed",
             "reason",
-            "idle_ttl"
+            "pool_idle_timeout"
         ),
         1,
-        "expired idle session must be counted as idle_ttl close"
+        "expired idle session must be counted as pool_idle_timeout close"
     );
 
-    // shutdown: idle sessions drained for a node.
+    // node_shutdown: idle sessions drained for a node.
     let (pool, recorder) = bench_pool(SessionPoolSettings::new().with_limit(2));
     let lease = pool.acquire_explicit().await.expect("acquire");
     lease.return_to_pool();
     pool.observer_for_metrics_tests()
         .node_shutdown(&http::Uri::from_static("http://127.0.0.1/bench"));
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "shutdown"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.closed", "reason", "node_shutdown"),
         1,
-        "drained idle sessions must be counted as shutdown close"
+        "drained idle sessions must be counted as node_shutdown close"
     );
     assert_gauges_match_stats(&pool, &recorder);
 }
@@ -594,7 +590,7 @@ async fn returned_keepalive_failure_closes_with_keepalive_reason() {
     assert_invalidated_session_close(
         SessionPoolLease::invalidate_keepalive,
         true,
-        "keepalive_failed",
+        "transport_error",
         "bad_session",
     )
     .await;
@@ -606,7 +602,7 @@ async fn returned_broken_session_closes_with_bad_session_reason() {
         SessionPoolLease::invalidate,
         true,
         "bad_session",
-        "keepalive_failed",
+        "transport_error",
     )
     .await;
 }
@@ -616,7 +612,7 @@ async fn abnormal_drop_preserves_keepalive_failure_reason() {
     assert_invalidated_session_close(
         SessionPoolLease::invalidate_keepalive,
         false,
-        "keepalive_failed",
+        "transport_error",
         "bad_session",
     )
     .await;
@@ -630,7 +626,7 @@ async fn session_use_duration_is_recorded_on_return() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     lease.return_to_pool();
 
-    let observations = recorder.histogram_observations("ydb_session_pool_session_use_seconds");
+    let observations = recorder.histogram_observations("ydb.query.session.use.duration");
     assert_eq!(observations.len(), 1, "exactly one use duration on return");
     assert!(
         observations[0] >= 0.004,
@@ -657,7 +653,7 @@ fn attach_stream_close_reasons_are_counted_via_observer() {
     for reason in SessionPoolAttachStreamCloseReason::LABELS {
         assert_eq!(
             recorder.counter_value_with_label(
-                "ydb_session_pool_attach_stream_closed_total",
+                "ydb.query.session.attach_stream.closed",
                 "reason",
                 reason
             ),
@@ -674,21 +670,13 @@ async fn warm_up_overflow_closes_sessions_as_pool_full() {
         .await
         .expect("warm-up must succeed");
 
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "idle"), 2.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "idle"), 2.0);
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "pool_full"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.retired", "reason", "pool_full"),
         3
     );
     assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
-            "reason",
-            "usage_limit"
-        ),
+        recorder.counter_value_with_label("ydb.query.session.retired", "reason", "usage_limit"),
         0
     );
 }
@@ -704,35 +692,35 @@ async fn two_pools_contribute_deltas_and_drop_independently() {
         SessionPoolSettings::new().with_limit(3),
         recorder.clone(),
     );
-    assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 5.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.max"), 5.0);
 
     let first_lease = first.acquire_explicit().await.expect("first pool acquire");
     let second_lease = second
         .acquire_explicit()
         .await
         .expect("second pool acquire");
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "active"), 2.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "used"), 2.0);
     first_lease.return_to_pool();
     second_lease.return_to_pool();
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "idle"), 2.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "idle"), 2.0);
 
     drop(first);
-    assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 3.0);
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "idle"), 1.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.max"), 3.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "idle"), 1.0);
     assert_eq!(
         recorder.counter_value_with_label(
-            "ydb_session_pool_sessions_closed_total",
+            "ydb.query.session.closed",
             "reason",
-            "shutdown"
+            "pool_graceful_shutdown"
         ),
         1
     );
 
     drop(second);
-    assert_eq!(recorder.gauge_value("ydb_session_pool_sessions"), 0.0);
-    assert_eq!(recorder.gauge_value("ydb_session_pool_size_limit"), 0.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.count"), 0.0);
+    assert_eq!(recorder.gauge_value("ydb.query.session.max"), 0.0);
     assert_eq!(
-        recorder.gauge_value("ydb_session_pool_pending_requests"),
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
         0.0
     );
 }
@@ -758,11 +746,11 @@ async fn parallel_mutations_keep_additive_gauges_consistent() {
     }
 
     assert_gauges_match_stats(&pool, &recorder);
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "active"), 0.0);
-    assert_eq!(gauge(&recorder, "ydb_session_pool_sessions", "idle"), 4.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "used"), 0.0);
+    assert_eq!(gauge(&recorder, "ydb.query.session.count", "idle"), 4.0);
     assert!(
         recorder
-            .gauge_observations("ydb_session_pool_sessions")
+            .gauge_observations("ydb.query.session.count")
             .iter()
             .all(|value| *value >= 0.0),
         "ordered per-pool deltas must never produce negative gauges"

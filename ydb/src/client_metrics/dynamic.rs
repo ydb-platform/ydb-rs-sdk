@@ -165,9 +165,9 @@ define_grpc_dynamic_caches! {
 #[derive(Default)]
 pub(crate) struct DynamicCaches {
     pub(crate) grpc: GrpcDynamicCaches,
-    /// `ydb_query_errors_total` keyed by (operation index, static status code).
+    /// `ydb.query.operation.failed` keyed by (operation index, static status code).
     pub(crate) query_errors: RwLock<HashMap<QueryErrorsKey, CounterHandle>>,
-    /// `ydb_query_transaction_retries_total` keyed by static status code.
+    /// `ydb.query.transaction.retry.started` keyed by static status code.
     pub(crate) query_tx_retries: RwLock<HashMap<QueryTransactionRetriesKey, CounterHandle>>,
     /// One CLOCK cache and budget for all transaction/query-name combinations.
     pub(crate) query_handles: super::query_names::QueryHandleCache,
