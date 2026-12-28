@@ -591,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_then_keepalive_failure_preserves_broken() {
+    fn broken_then_transport_error_preserves_broken() {
         let health = SessionHealth::new();
 
         health.mark_broken();
@@ -602,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_failure_then_broken_preserves_keepalive_failure() {
+    fn transport_error_then_broken_preserves_transport_error() {
         let health = SessionHealth::new();
 
         health.mark_transport_error();
@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_keepalive_failure_never_exposes_broken() {
+    fn concurrent_transport_error_never_exposes_broken() {
         const ITERATIONS: usize = 10_000;
         const THREADS: usize = 2;
         const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -674,13 +674,13 @@ mod tests {
                 }
                 (mismatch, timeout)
             });
-            writer.join().expect("keepalive writer must finish");
+            writer.join().expect("transport error writer must finish");
             reader.join().expect("close-cause reader must finish")
         });
 
         assert_eq!(
             mismatch, None,
-            "a terminal keepalive failure must expose its actual cause"
+            "a terminal transport error must expose its actual cause"
         );
         assert_eq!(timeout, None, "close-cause reader timed out");
     }

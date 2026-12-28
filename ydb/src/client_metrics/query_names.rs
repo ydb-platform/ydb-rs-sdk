@@ -5,6 +5,8 @@
 //! handles: a later operation registers the name again with its original label.
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -42,18 +44,17 @@ fn warn_limiter_for(kind: MetricNameKind) -> &'static WarnLimiter {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_QUERY_WARN_LIMITER: std::cell::Cell<Option<&'static WarnLimiter>> =
-        const { std::cell::Cell::new(None) };
-    static TEST_TRANSACTION_WARN_LIMITER: std::cell::Cell<Option<&'static WarnLimiter>> =
-        const { std::cell::Cell::new(None) };
-    static TEST_WARN_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_QUERY_WARN_LIMITER: Cell<Option<&'static WarnLimiter>> = const { Cell::new(None) };
+    static TEST_TRANSACTION_WARN_LIMITER: Cell<Option<&'static WarnLimiter>> =
+        const { Cell::new(None) };
+    static TEST_WARN_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 fn test_warn_limiter_override(kind: MetricNameKind) -> Option<&'static WarnLimiter> {
     match kind {
-        MetricNameKind::Query => TEST_QUERY_WARN_LIMITER.with(std::cell::Cell::get),
-        MetricNameKind::Transaction => TEST_TRANSACTION_WARN_LIMITER.with(std::cell::Cell::get),
+        MetricNameKind::Query => TEST_QUERY_WARN_LIMITER.with(Cell::get),
+        MetricNameKind::Transaction => TEST_TRANSACTION_WARN_LIMITER.with(Cell::get),
     }
 }
 
@@ -132,7 +133,7 @@ impl WarnLimiter {
 
 fn warn_now_ms() -> u64 {
     #[cfg(test)]
-    if let Some(now_ms) = TEST_WARN_NOW_MS.with(std::cell::Cell::get) {
+    if let Some(now_ms) = TEST_WARN_NOW_MS.with(Cell::get) {
         return now_ms;
     }
     u64::try_from(WARN_EPOCH.elapsed().as_millis()).unwrap_or(NEVER_WARNED - 1)
@@ -156,6 +157,9 @@ struct QueryHandleCacheInner {
     order: VecDeque<(Arc<str>, Arc<str>)>,
 }
 
+#[cfg(test)]
+type AfterWriteLockHook = Arc<dyn Fn(&mut QueryHandleCacheInner, &str, &str) + Send + Sync>;
+
 /// Bounded per-client cache for all transaction/query-name combinations.
 ///
 /// Transaction terminal and common-operation handles share the `(name, "")`
@@ -164,9 +168,6 @@ struct QueryHandleCacheInner {
 /// transaction root, so a cached child never outlives that root. A later operation
 /// builds an evicted valid name again with its original label value; no name is
 /// remapped to an overflow bucket.
-#[cfg(test)]
-type AfterWriteLockHook = Arc<dyn Fn(&mut QueryHandleCacheInner, &str, &str) + Send + Sync>;
-
 pub(crate) struct QueryHandleCache {
     inner: RwLock<QueryHandleCacheInner>,
     capacity: usize,
@@ -1058,10 +1059,10 @@ mod tests {
     struct WarnOverrideGuard;
 
     impl WarnOverrideGuard {
-        fn new(query: &'static WarnLimiter, transaction: &'static WarnLimiter) -> Self {
-            TEST_QUERY_WARN_LIMITER.with(|cell| cell.set(Some(query)));
-            TEST_TRANSACTION_WARN_LIMITER.with(|cell| cell.set(Some(transaction)));
-            TEST_WARN_NOW_MS.with(|cell| cell.set(Some(0)));
+        fn new(now_ms: u64) -> Self {
+            TEST_QUERY_WARN_LIMITER.with(|cell| cell.set(Some(test_warn_limiter())));
+            TEST_TRANSACTION_WARN_LIMITER.with(|cell| cell.set(Some(test_warn_limiter())));
+            TEST_WARN_NOW_MS.with(|cell| cell.set(Some(now_ms)));
             Self
         }
     }
@@ -1095,71 +1096,40 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn canonical_query_name_wrapper_rate_limits_with_injected_time() {
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
-        let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
-
+    fn assert_wrapper_rate_limits(canonicalize: fn(&str) -> &str, field_name: &str) {
+        let _guard = WarnOverrideGuard::new(0);
         let warnings = warning_events(|| {
-            set_test_now_ms(0);
-            assert_eq!(canonical_query_name("Bad-Query"), INVALID_QUERY_NAME);
+            assert_eq!(canonicalize("Bad-Name"), INVALID_QUERY_NAME);
             set_test_now_ms(500);
-            assert_eq!(canonical_query_name("Suppressed-Query"), INVALID_QUERY_NAME);
+            assert_eq!(canonicalize("Suppressed-Name"), INVALID_QUERY_NAME);
             set_test_now_ms(1_000);
-            assert_eq!(
-                canonical_query_name("After-Window-Query"),
-                INVALID_QUERY_NAME
-            );
+            assert_eq!(canonicalize("After-Window-Name"), INVALID_QUERY_NAME);
         });
 
         assert_eq!(
             observed_warning_tuples(&warnings),
             vec![
-                ("query_name", "Bad-Query", Some(0)),
-                ("query_name", "After-Window-Query", Some(1)),
+                (field_name, "Bad-Name", Some(0)),
+                (field_name, "After-Window-Name", Some(1)),
             ]
         );
+    }
+
+    #[test]
+    fn canonical_query_name_wrapper_rate_limits_with_injected_time() {
+        assert_wrapper_rate_limits(canonical_query_name, "query_name");
     }
 
     #[test]
     fn canonical_transaction_name_wrapper_rate_limits_with_injected_time() {
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
-        let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
-
-        let warnings = warning_events(|| {
-            set_test_now_ms(0);
-            assert_eq!(canonical_transaction_name("Bad-Tx"), INVALID_QUERY_NAME);
-            set_test_now_ms(500);
-            assert_eq!(
-                canonical_transaction_name("Suppressed-Tx"),
-                INVALID_QUERY_NAME
-            );
-            set_test_now_ms(1_000);
-            assert_eq!(
-                canonical_transaction_name("After-Window-Tx"),
-                INVALID_QUERY_NAME
-            );
-        });
-
-        assert_eq!(
-            observed_warning_tuples(&warnings),
-            vec![
-                ("transaction_name", "Bad-Tx", Some(0)),
-                ("transaction_name", "After-Window-Tx", Some(1)),
-            ]
-        );
+        assert_wrapper_rate_limits(canonical_transaction_name, "transaction_name");
     }
 
     #[test]
     fn canonical_name_wrappers_use_independent_limiters() {
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
         {
-            let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
+            let _guard = WarnOverrideGuard::new(0);
             let warnings = warning_events(|| {
-                set_test_now_ms(0);
                 canonical_query_name("Bad-Query-0");
                 canonical_transaction_name("Bad-Transaction-0");
             });
@@ -1172,54 +1142,50 @@ mod tests {
             );
         }
 
-        // An already-warned query limiter suppresses only query warnings.
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
-        {
-            let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
-            let first = warning_events(|| {
-                set_test_now_ms(0);
-                canonical_query_name("Bad-Query-0");
-            });
-            assert_eq!(first.len(), 1);
-            let second = warning_events(|| {
-                set_test_now_ms(500);
-                canonical_query_name("Bad-Query-500");
-                canonical_transaction_name("Bad-Transaction-500");
-            });
-            assert_eq!(
-                observed_warning_tuples(&second),
-                vec![("transaction_name", "Bad-Transaction-500", Some(0))]
-            );
-        }
+        // An already-warned limiter of one kind suppresses only warnings of that kind.
+        let cases = [
+            (
+                canonical_query_name as fn(&str) -> &str,
+                "query_name",
+                canonical_transaction_name as fn(&str) -> &str,
+                "transaction_name",
+            ),
+            (
+                canonical_transaction_name as fn(&str) -> &str,
+                "transaction_name",
+                canonical_query_name as fn(&str) -> &str,
+                "query_name",
+            ),
+        ];
+        for (first_fn, first_field, second_fn, second_field) in cases {
+            let _guard = WarnOverrideGuard::new(0);
+            let first_input = format!("Bad-{first_field}-first");
+            let suppressed_input = format!("Suppressed-{first_field}-500");
+            let other_input = format!("Other-{second_field}-500");
 
-        // An already-warned transaction limiter suppresses only transaction warnings.
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
-        {
-            let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
             let first = warning_events(|| {
-                set_test_now_ms(0);
-                canonical_transaction_name("Bad-Transaction-0");
+                first_fn(&first_input);
             });
-            assert_eq!(first.len(), 1);
+            assert_eq!(
+                observed_warning_tuples(&first),
+                vec![(first_field, first_input.as_str(), Some(0))]
+            );
+
             let second = warning_events(|| {
                 set_test_now_ms(500);
-                canonical_query_name("Bad-Query-500");
-                canonical_transaction_name("Bad-Transaction-500");
+                first_fn(&suppressed_input);
+                second_fn(&other_input);
             });
             assert_eq!(
                 observed_warning_tuples(&second),
-                vec![("query_name", "Bad-Query-500", Some(0))]
+                vec![(second_field, other_input.as_str(), Some(0))]
             );
         }
     }
 
     #[test]
     fn canonical_name_wrappers_do_not_warn_for_valid_names() {
-        let query_limiter = test_warn_limiter();
-        let transaction_limiter = test_warn_limiter();
-        let _guard = WarnOverrideGuard::new(query_limiter, transaction_limiter);
+        let _guard = WarnOverrideGuard::new(0);
 
         let warnings = warning_events(|| {
             for now_ms in [0, 500, 1_000] {

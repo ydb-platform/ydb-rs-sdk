@@ -170,8 +170,8 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
     /// rows: in addition to the common `ydb.query.operation.completed`,
     /// `ydb.query.operation.duration`, `ydb.query.operation.failed`,
     /// `ydb.query.operation.result.rows`, and `ydb.query.operation.result.bytes`
-    /// series the operation is
-    /// recorded into `ydb.query.named.operation.completed{transaction_name,query_name,result}`,
+    /// series the operation is recorded into
+    /// `ydb.query.named.operation.completed{transaction_name,query_name,result}`,
     /// `ydb.query.named.operation.duration{transaction_name,query_name}`,
     /// `ydb.query.named.operation.failed{transaction_name,query_name,status_code}` (on failure), and
     /// `ydb.query.named.result.rows` / `ydb.query.named.result.bytes{transaction_name,query_name}`
