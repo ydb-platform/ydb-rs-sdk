@@ -167,7 +167,10 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
     }
 
     /// Give the call an application-chosen name for the named query metric
-    /// rows: in addition to the common `ydb_query_*` series the operation is
+    /// rows: in addition to the common `ydb.query.operation.completed`,
+    /// `ydb.query.operation.duration`, `ydb.query.operation.failed`,
+    /// `ydb.query.operation.result.rows`, and `ydb.query.operation.result.bytes`
+    /// series the operation is
     /// recorded into `ydb.query.named.operation.completed{transaction_name,query_name,result}`,
     /// `ydb.query.named.operation.duration{transaction_name,query_name}`,
     /// `ydb.query.named.operation.failed{transaction_name,query_name,status_code}` (on failure), and

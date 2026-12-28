@@ -101,8 +101,13 @@ impl<'a, F, T> RetryTxBuilder<'a, F, T> {
     /// The default metrics adapter records malformed names as `transaction_name="__invalid__"`
     /// without interrupting the transaction. A process-wide limiter emits at most one warning per
     /// second for malformed transaction names; the next warning includes the number suppressed.
-    /// Each name owns four terminal metric series and adds five common-query
-    /// series for each operation when that operation is first recorded inside the transaction.
+    /// Each name lazily registers five common-operation series (two
+    /// `ydb.query.operation.completed` results, duration, result rows, and result
+    /// bytes) per operation when that operation's outcome or result size is first
+    /// recorded inside the transaction, and its four terminal series (three
+    /// `ydb.query.transaction.completed` results and one `ydb.client.retry.duration`
+    /// histogram) only when a transaction outcome or retry is first recorded;
+    /// named-query series are registered per `(transaction_name, query_name)` pair instead.
     /// Calls without a name use `transaction_name=""`, so named and unnamed series remain
     /// compatible with Prometheus recorders.
     pub fn with_name(mut self, transaction_name: impl Into<Cow<'static, str>>) -> Self {

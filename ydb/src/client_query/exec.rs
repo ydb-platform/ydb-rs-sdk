@@ -39,8 +39,10 @@ pub(crate) struct CallOptions {
     pub tx_mode: Option<TxMode>,
     /// One-shot [`QueryClient`] only: send `ExecuteQuery` with an empty `session_id`.
     pub implicit_session: bool,
-    /// Constant application-chosen name for the named query metric rows
-    /// (`ydb_query_named_*`); recorded into the `ydb.query.name` span field too,
+    /// Constant application-chosen name for the named query metric series
+    /// (`ydb.query.named.operation.completed`, `ydb.query.named.operation.duration`,
+    /// `ydb.query.named.operation.failed`, `ydb.query.named.result.rows`,
+    /// `ydb.query.named.result.bytes`); recorded into the `ydb.query.name` span field too,
     /// so traces and metric series correlate.
     pub query_name: Option<Cow<'static, str>>,
 }

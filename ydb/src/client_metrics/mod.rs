@@ -1987,25 +1987,38 @@ mod tests {
 
         // The pool series are pre-registered too; this test pins existing only.
         let existing = expected_metric_names();
-        let mut registered: Vec<CapturedMetric> = capture
+        let registered: Vec<CapturedMetric> = capture
             .registered()
             .into_iter()
             .filter(|metric| existing.contains(&metric.name.as_str()))
             .collect();
-        registered.sort_by(|a, b| a.name.cmp(&b.name));
-        registered.dedup_by(|a, b| a.name == b.name);
+        let mut registered_names: Vec<&str> = registered
+            .iter()
+            .map(|metric| metric.name.as_str())
+            .collect();
+        registered_names.sort_unstable();
+        registered_names.dedup();
         let mut expected = expected_metric_names();
         expected.sort_unstable();
         assert_eq!(
-            registered
-                .iter()
-                .map(|m| m.name.as_str())
-                .collect::<Vec<_>>(),
-            expected,
+            registered_names, expected,
             "all existing series must register under their canonical names"
         );
 
         for metric in &registered {
+            let catalog_keys = expected_catalog_label_keys(metric);
+            let mut expected_keys = vec!["driver_name", "env"];
+            expected_keys.extend_from_slice(&catalog_keys[1..]);
+            assert_eq!(
+                metric
+                    .labels
+                    .iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect::<Vec<_>>(),
+                expected_keys,
+                "metric {} must keep the full label key order",
+                metric.name
+            );
             assert_eq!(
                 &metric.labels[..2],
                 [
@@ -2016,6 +2029,31 @@ mod tests {
                 metric.name
             );
         }
+
+        let retry_series: Vec<&CapturedMetric> = registered
+            .iter()
+            .filter(|metric| metric.name == "ydb.client.retry.duration")
+            .collect();
+        assert!(
+            retry_series.iter().any(|metric| metric
+                .labels
+                .iter()
+                .any(|(key, value)| key == "operation.name" && value == "ExecuteQuery")),
+            "ydb.client.retry.duration must register the ExecuteQuery series"
+        );
+        assert!(
+            retry_series.iter().any(|metric| {
+                metric
+                    .labels
+                    .iter()
+                    .any(|(key, value)| key == "operation.name" && value == "RetryTransaction")
+                    && metric
+                        .labels
+                        .iter()
+                        .any(|(key, _)| key == "transaction_name")
+            }),
+            "ydb.client.retry.duration must register the RetryTransaction series with transaction_name"
+        );
     }
 
     #[test]

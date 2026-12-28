@@ -259,6 +259,21 @@ async fn credentials_provider_failure_during_build_does_not_record_transport_req
         0,
         "build-time credentials provider failure must not record RPC duration"
     );
+    for name in [
+        "ydb_grpc_client_requests",
+        "ydb_grpc_client_errors",
+        "ydb_grpc_client_request_duration",
+    ] {
+        assert!(
+            !metric_present(&registry, name),
+            "build-time credentials provider failure must not register {name} family"
+        );
+    }
+    assert_eq!(
+        counter_value(&registry, "ydb_client_driver_created"),
+        1,
+        "the recorder registry must be live and readable after the failed build"
+    );
 
     Ok(())
 }

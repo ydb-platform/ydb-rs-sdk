@@ -91,13 +91,14 @@ pub(super) struct AttachedSession {
     health: Arc<SessionHealth>,
 }
 
-/// Why a session became unusable, distinguishing keep-alive (attach stream) failures
-/// from other breaks for the close-reason metric.
+/// Why a session became unusable, distinguishing transport errors (dial, RPC,
+/// transport status, or deadline errors surfaced from the attach stream) from
+/// other breaks for the close-reason metric.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionCloseCause {
     Healthy,
     Broken,
-    KeepaliveFailed,
+    TransportError,
     SessionShutdown,
     NodeShutdown,
     AttachClosed,
@@ -110,7 +111,7 @@ impl SessionCloseCause {
     const STORED_HEALTHY: u8 = Self::Healthy as u8;
     #[cfg(test)]
     const STORED_BROKEN: u8 = Self::Broken as u8;
-    const STORED_KEEPALIVE_FAILED: u8 = Self::KeepaliveFailed as u8;
+    const STORED_TRANSPORT_ERROR: u8 = Self::TransportError as u8;
     const STORED_SESSION_SHUTDOWN: u8 = Self::SessionShutdown as u8;
     const STORED_NODE_SHUTDOWN: u8 = Self::NodeShutdown as u8;
     const STORED_ATTACH_CLOSED: u8 = Self::AttachClosed as u8;
@@ -119,7 +120,7 @@ impl SessionCloseCause {
     fn from_stored(value: u8) -> Self {
         match value {
             Self::STORED_HEALTHY => Self::Healthy,
-            Self::STORED_KEEPALIVE_FAILED => Self::KeepaliveFailed,
+            Self::STORED_TRANSPORT_ERROR => Self::TransportError,
             Self::STORED_SESSION_SHUTDOWN => Self::SessionShutdown,
             Self::STORED_NODE_SHUTDOWN => Self::NodeShutdown,
             Self::STORED_ATTACH_CLOSED => Self::AttachClosed,
@@ -135,7 +136,7 @@ impl SessionCloseCause {
 enum TerminalCloseCause {
     #[cfg(test)]
     Broken = SessionCloseCause::STORED_BROKEN,
-    KeepaliveFailed = SessionCloseCause::STORED_KEEPALIVE_FAILED,
+    TransportError = SessionCloseCause::STORED_TRANSPORT_ERROR,
     SessionShutdown = SessionCloseCause::STORED_SESSION_SHUTDOWN,
     NodeShutdown = SessionCloseCause::STORED_NODE_SHUTDOWN,
     AttachClosed = SessionCloseCause::STORED_ATTACH_CLOSED,
@@ -165,8 +166,8 @@ impl AttachedSession {
     }
 
     #[cfg(test)]
-    pub(super) fn invalidate_keepalive(&self) {
-        self.health.mark_keepalive_failed();
+    pub(super) fn invalidate_transport_error(&self) {
+        self.health.mark_transport_error();
     }
 
     pub(super) fn ensure_healthy(&self) -> YdbResult<()> {
@@ -311,8 +312,8 @@ impl SessionHealth {
     }
 
     #[cfg(test)]
-    fn mark_keepalive_failed(&self) {
-        self.transition_from_healthy(TerminalCloseCause::KeepaliveFailed);
+    fn mark_transport_error(&self) {
+        self.transition_from_healthy(TerminalCloseCause::TransportError);
     }
 
     fn transition_from_healthy(&self, cause: TerminalCloseCause) {
@@ -460,7 +461,7 @@ async fn listen_attach_stream(
                     | YdbError::TransportGRPCStatus(_)
                     | YdbError::DeadlineExceeded => (
                         SessionPoolAttachStreamCloseReason::Error,
-                        TerminalCloseCause::KeepaliveFailed,
+                        TerminalCloseCause::TransportError,
                     ),
                     _ => (
                         SessionPoolAttachStreamCloseReason::StreamClosed,
@@ -494,7 +495,7 @@ fn finish_attach_stream(
     notify: impl FnOnce(),
 ) {
     let cause = match reason {
-        SessionPoolAttachStreamCloseReason::Error => TerminalCloseCause::KeepaliveFailed,
+        SessionPoolAttachStreamCloseReason::Error => TerminalCloseCause::TransportError,
         SessionPoolAttachStreamCloseReason::SessionShutdown => TerminalCloseCause::SessionShutdown,
         SessionPoolAttachStreamCloseReason::NodeShutdown => TerminalCloseCause::NodeShutdown,
         SessionPoolAttachStreamCloseReason::StreamClosed => TerminalCloseCause::AttachClosed,
@@ -561,7 +562,7 @@ mod tests {
         listener.join().expect("listener thread must not panic");
         assert_eq!(
             observed,
-            SessionCloseCause::KeepaliveFailed,
+            SessionCloseCause::TransportError,
             "a lease returned while the observer runs must already see terminal health"
         );
     }
@@ -581,7 +582,7 @@ mod tests {
                 SessionPoolAttachStreamCloseReason::StreamClosed,
                 "AttachClosed",
             ),
-            (SessionPoolAttachStreamCloseReason::Error, "KeepaliveFailed"),
+            (SessionPoolAttachStreamCloseReason::Error, "TransportError"),
         ] {
             let health = SessionHealth::new();
             finish_attach_stream(&health, reason, || {});
@@ -594,7 +595,7 @@ mod tests {
         let health = SessionHealth::new();
 
         health.mark_broken();
-        health.mark_keepalive_failed();
+        health.mark_transport_error();
 
         assert!(!health.is_healthy());
         assert_eq!(health.close_cause(), SessionCloseCause::Broken);
@@ -604,11 +605,11 @@ mod tests {
     fn keepalive_failure_then_broken_preserves_keepalive_failure() {
         let health = SessionHealth::new();
 
-        health.mark_keepalive_failed();
+        health.mark_transport_error();
         health.mark_broken();
 
         assert!(!health.is_healthy());
-        assert_eq!(health.close_cause(), SessionCloseCause::KeepaliveFailed);
+        assert_eq!(health.close_cause(), SessionCloseCause::TransportError);
     }
 
     #[test]
@@ -643,7 +644,7 @@ mod tests {
             let writer = scope.spawn(|| {
                 for health in &healths {
                     start.wait();
-                    health.mark_keepalive_failed();
+                    health.mark_transport_error();
                     finish.wait();
                 }
             });
@@ -663,7 +664,7 @@ mod tests {
                     };
                     if terminal {
                         let cause = health.close_cause();
-                        if cause != SessionCloseCause::KeepaliveFailed && mismatch.is_none() {
+                        if cause != SessionCloseCause::TransportError && mismatch.is_none() {
                             mismatch = Some((index, cause));
                         }
                     } else if timeout.is_none() {

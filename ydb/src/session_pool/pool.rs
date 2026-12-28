@@ -317,8 +317,8 @@ impl SessionPoolLease {
     }
 
     #[cfg(test)]
-    pub(crate) fn invalidate_keepalive(&mut self) {
-        self.inner.record.session.invalidate_keepalive();
+    pub(crate) fn invalidate_transport_error(&mut self) {
+        self.inner.record.session.invalidate_transport_error();
     }
 }
 
@@ -572,7 +572,7 @@ impl SessionPoolInner {
     /// the session record was dropped while its close emission was armed.
     pub(super) fn record_abnormal_session_close(&self, close_cause: SessionCloseCause) {
         let reason = match close_cause {
-            SessionCloseCause::KeepaliveFailed => SessionPoolCloseReason::TransportError,
+            SessionCloseCause::TransportError => SessionPoolCloseReason::TransportError,
             SessionCloseCause::SessionShutdown => SessionPoolCloseReason::SessionShutdown,
             SessionCloseCause::NodeShutdown => SessionPoolCloseReason::NodeShutdown,
             SessionCloseCause::AttachClosed => SessionPoolCloseReason::AttachClosed,
@@ -946,7 +946,7 @@ fn session_close_reason(
         SessionCloseCause::Broken | SessionCloseCause::BadSession => {
             return Some(SessionPoolCloseReason::BadSession);
         }
-        SessionCloseCause::KeepaliveFailed => {
+        SessionCloseCause::TransportError => {
             return Some(SessionPoolCloseReason::TransportError);
         }
         SessionCloseCause::SessionShutdown => {
@@ -1169,7 +1169,7 @@ mod unit_tests {
                 0,
                 created,
                 last_used,
-                SessionCloseCause::KeepaliveFailed
+                SessionCloseCause::TransportError
             ),
             Some(SessionPoolCloseReason::TransportError)
         );

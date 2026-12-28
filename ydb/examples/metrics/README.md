@@ -278,9 +278,13 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   selecting named children before their transaction root.
   This is not a name limit or an overflow bucket: an evicted name is registered again
   with its original label, while an external backend may retain all previously
-  registered series. Each transaction name adds four terminal series and five
-  common-query series for each operation when that operation is first recorded inside
-  the transaction.
+  registered series. Each transaction name lazily registers five common-operation
+  series (two `ydb.query.operation.completed` results, duration, result rows, and
+  result bytes) per operation when that operation's outcome or result size is
+  first recorded inside the transaction, and its four terminal series (three
+  `ydb.query.transaction.completed` results and one `ydb.client.retry.duration`
+  histogram) only when a transaction outcome or retry is first recorded;
+  named-query series are registered per `(transaction_name, query_name)` pair instead.
 
 ## Migrating existing queries and alerts
 

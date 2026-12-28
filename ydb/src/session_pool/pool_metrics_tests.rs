@@ -588,7 +588,7 @@ async fn assert_invalidated_session_close(
 #[tokio::test]
 async fn returned_keepalive_failure_closes_with_keepalive_reason() {
     assert_invalidated_session_close(
-        SessionPoolLease::invalidate_keepalive,
+        SessionPoolLease::invalidate_transport_error,
         true,
         "transport_error",
         "bad_session",
@@ -610,7 +610,7 @@ async fn returned_broken_session_closes_with_bad_session_reason() {
 #[tokio::test]
 async fn abnormal_drop_preserves_keepalive_failure_reason() {
     assert_invalidated_session_close(
-        SessionPoolLease::invalidate_keepalive,
+        SessionPoolLease::invalidate_transport_error,
         false,
         "transport_error",
         "bad_session",
