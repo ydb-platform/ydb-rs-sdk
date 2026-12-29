@@ -183,8 +183,8 @@ impl<'a, K, S> CallBuilder<'a, K, S> {
     /// strings are borrowed without allocation; owned `String` values are also
     /// supported. The default metrics adapter records malformed names under
     /// `query_name="__invalid__"` and shares one bounded-cache entry for all of
-    /// them. A process-wide limiter emits at most one warning per second for
-    /// malformed query names; the next warning includes the number suppressed.
+    /// them. A process-wide limiter for malformed query names emits at most one
+    /// warning per second; the next warning includes the number suppressed.
     /// Validation never interrupts the query. The name is also recorded as the
     /// `ydb.query.name` span field, so traces correlate with the metric rows.
     /// Calls without a name write only the common series.
@@ -482,7 +482,7 @@ fn record_row_query_time(core: &ExecTarget<'_>, delta: Duration) {
     match core {
         ExecTarget::Client(core) => core
             .metrics_recorder
-            .client_row_query_time_histogram()
+            .client_retry_duration()
             .record(delta.as_secs_f64()),
         ExecTarget::Tx(core) => core
             .metrics_recorder

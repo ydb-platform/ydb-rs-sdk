@@ -106,6 +106,9 @@ in **seconds**. The `.duration` and `.create_time` suffix matchers select the
 canonical SDK names before exposition. The shared buckets span 0.0005–60 s.
 Result rows are exact counts; result bytes are approximate u64 counts. Both
 share the `RESULT_SIZE_BUCKETS` list and use explicit full-name matchers.
+`MetricUnit::Count` covers every count family, including OpenTelemetry count
+families annotated with `{session}` or `{operation}` units (the public enum has
+no separate variants for annotation units).
 Histograms render as `<name>_bucket/_sum/_count`; Grafana uses
 `histogram_quantile` over the translated names.
 
@@ -217,9 +220,13 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   `BadSession`/`SessionExpired` statuses from AttachSession use `attach_closed`
   for this listener event and `bad_session` for the session close, never
   `transport_error` unless an actual transport error occurred. Other terminal
-  YDB statuses, including `SessionBusy` and `Overloaded`, use `attach_closed`
-  for both events rather than claiming a transport failure or introducing a new
-  reason value.
+  YDB statuses, including `SessionBusy` and `Overloaded`, and non-transport
+  client-side `DeadlineExceeded` errors use `attach_closed` for both events
+  rather than claiming a transport failure or introducing a new reason value.
+  `DeadlineExceeded` therefore splits by origin: a server gRPC
+  `Code::DeadlineExceeded` status arrives as `TransportGRPCStatus` and stays
+  `transport_error` for both events, while an `YdbError::DeadlineExceeded`
+  value takes the non-transport `attach_closed` path.
   Pool gauges are additive across pools sharing a recorder; dropping a pool
   subtracts only its own contribution. `cancelled` means the acquire future was
   dropped before completion. Aborting an attach listener during ordinary session
@@ -267,9 +274,10 @@ sets are otherwise closed enums — dashboards must use these exact strings:
   `Cow<'static, str>`. Never use query text, parameters, identifiers, or other
   unbounded runtime data. The default metrics adapter records malformed query names
   under `query_name="__invalid__"` and malformed transaction names under
-  `transaction_name="__invalid__"`, without interrupting execution. Separate
-  process-wide limiters emit at most one warning per second for each kind; the
-  next warning includes the number suppressed. All malformed names of each kind
+  `transaction_name="__invalid__"`, without interrupting execution. Two separate
+  process-wide limiters emit at most one warning per second each (one for query
+  names, one for transaction names); the next warning includes the number
+  suppressed. All malformed names of each kind
   share a single cache entry (`__invalid__`). Each client keeps at most 1000 logical
   `(transaction_name, query_name)` combinations in one internal CLOCK cache,
   including transaction roots and named queries outside named transactions.

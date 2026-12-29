@@ -99,8 +99,9 @@ impl<'a, F, T> RetryTxBuilder<'a, F, T> {
     /// without allocation, and owned `String` values are supported.
     ///
     /// The default metrics adapter records malformed names as `transaction_name="__invalid__"`
-    /// without interrupting the transaction. A process-wide limiter emits at most one warning per
-    /// second for malformed transaction names; the next warning includes the number suppressed.
+    /// without interrupting the transaction. A process-wide limiter for malformed
+    /// transaction names emits at most one warning per second; the next warning
+    /// includes the number suppressed.
     /// Common operations inside a transaction register `ydb.query.operation.completed`
     /// (two `result` series: `ok` and `error`), `ydb.query.operation.duration`,
     /// `ydb.query.operation.result.rows`, and `ydb.query.operation.result.bytes`

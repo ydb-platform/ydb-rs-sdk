@@ -34,6 +34,36 @@ impl Credentials for FailingCredentials {
     }
 }
 
+fn assert_no_transport_series(registry: &prometheus::Registry) {
+    for name in ["ydb_grpc_client_requests", "ydb_grpc_client_errors"] {
+        assert_eq!(
+            counter_value(registry, name),
+            0,
+            "rejected credentials must not change {name}"
+        );
+    }
+    assert_eq!(
+        histogram_sample_count(registry, "ydb_grpc_client_request_duration"),
+        0,
+        "rejected credentials must not record RPC duration"
+    );
+    assert_eq!(
+        counter_value(registry, "ydb_grpc_client_stream_messages"),
+        0,
+        "rejected credentials must not record stream messages"
+    );
+    for name in [
+        "ydb_grpc_client_requests",
+        "ydb_grpc_client_errors",
+        "ydb_grpc_client_request_duration",
+    ] {
+        assert!(
+            !metric_present(registry, name),
+            "rejected credentials must not register the {name} family"
+        );
+    }
+}
+
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn grpc_request_metrics_after_query() -> YdbResult<()> {
@@ -192,23 +222,7 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
         "query must preserve the auth header error: {error:?}"
     );
 
-    for name in ["ydb_grpc_client_requests", "ydb_grpc_client_errors"] {
-        assert_eq!(
-            counter_value(&registry, name),
-            0,
-            "credentials failure before the channel must not change {name}"
-        );
-    }
-    assert_eq!(
-        histogram_sample_count(&registry, "ydb_grpc_client_request_duration"),
-        0,
-        "credentials failure before the channel must not record RPC duration"
-    );
-    assert_eq!(
-        counter_value(&registry, "ydb_grpc_client_stream_messages"),
-        0,
-        "credentials failure before the channel must not record stream messages"
-    );
+    assert_no_transport_series(&registry);
     // Channel-pool initialization happens before Auth runs and is not an RPC.
     assert_eq!(
         gauge_value_with_label(&registry, "ydb_grpc_client_connections", "state", "active"),
@@ -229,6 +243,7 @@ async fn auth_header_failure_does_not_record_transport_requests() -> YdbResult<(
 async fn credentials_provider_failure_during_build_does_not_record_transport_requests()
 -> YdbResult<()> {
     let (registry, recorder) = test_recorder();
+    // server endpoint only: token acquisition fails before any RPC handler runs.
     let handler = QueryRowHandler::new(tokio::sync::mpsc::unbounded_channel().0);
     let (server, _reply_tx) = MockServer::start(handler).await;
 
@@ -246,29 +261,13 @@ async fn credentials_provider_failure_during_build_does_not_record_transport_req
         result.is_err(),
         "client build must fail when the credentials provider cannot create the initial token"
     );
-
-    for name in ["ydb_grpc_client_requests", "ydb_grpc_client_errors"] {
-        assert_eq!(
-            counter_value(&registry, name),
-            0,
-            "build-time credentials provider failure must not change {name}"
-        );
-    }
-    assert_eq!(
-        histogram_sample_count(&registry, "ydb_grpc_client_request_duration"),
-        0,
-        "build-time credentials provider failure must not record RPC duration"
+    let error = result.err().expect("client build failure expected");
+    assert!(
+        matches!(&error, YdbError::Custom(message) if message.contains("token acquisition failed")),
+        "build must surface the credentials provider failure, got {error:?}"
     );
-    for name in [
-        "ydb_grpc_client_requests",
-        "ydb_grpc_client_errors",
-        "ydb_grpc_client_request_duration",
-    ] {
-        assert!(
-            !metric_present(&registry, name),
-            "build-time credentials provider failure must not register {name} family"
-        );
-    }
+
+    assert_no_transport_series(&registry);
     assert_eq!(
         counter_value(&registry, "ydb_client_driver_created"),
         1,

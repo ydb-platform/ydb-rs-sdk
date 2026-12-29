@@ -92,10 +92,20 @@ mod tests {
         let interceptor = MultiInterceptor::new()
             .with_interceptor(auth)
             .with_interceptor(MetricsInterceptor::new());
-        let request = http::Request::builder()
+        use crate::client_metrics::MetricsRecorder as _;
+        let recorder =
+            std::sync::Arc::new(crate::client_metrics::test_recorder::TestRecorder::new());
+        let endpoint: std::sync::Arc<str> = std::sync::Arc::from("host:2135");
+        let endpoint_context =
+            std::sync::Arc::new(crate::grpc_wrapper::runtime_interceptors::EndpointContext {
+                metrics: recorder.grpc_endpoint(&endpoint),
+                endpoint,
+            });
+        let mut request = http::Request::builder()
             .uri("/Ydb.Query.V1.QueryService/ExecuteQuery")
             .body(tonic::body::Body::default())
             .expect("valid test request");
+        request.extensions_mut().insert(endpoint_context);
         let mut metadata = None;
 
         let error = match interceptor.on_call(&mut metadata, request) {
@@ -115,5 +125,20 @@ mod tests {
             }
             other => panic!("unexpected interceptor error: {other}"),
         }
+        assert_eq!(
+            recorder.counter_value("ydb.grpc.client.requests"),
+            0,
+            "Auth runs before MetricsInterceptor, so a token failure must not record RPCs"
+        );
+        assert_eq!(
+            recorder.counter_value("ydb.grpc.client.errors"),
+            0,
+            "rejected token acquisition must not record transport errors"
+        );
+        assert_eq!(
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
+            0,
+            "rejected token acquisition must not record RPC duration"
+        );
     }
 }

@@ -52,7 +52,8 @@ impl Drop for CreateInProgressGuard<'_> {
 /// Declared before the permit so its drop runs after the permit is released or moved into a lease.
 /// The final refresh prevents a cancelled session creation from leaving a stale active gauge.
 /// It is intentionally unconditional: after `PendingAcquireGuard` has published an early error or
-/// cancellation, this refresh emits a zero delta and leaves the backend values unchanged.
+/// cancellation, this refresh sends five `increment` calls with delta `0.0`, leaving backend gauge
+/// values unchanged.
 struct SessionPermitGaugeGuard<'a> {
     inner: &'a SessionPoolInner,
 }
@@ -571,14 +572,10 @@ impl SessionPoolInner {
     /// Count a session close that was not handled by an explicit pool close site:
     /// the session record was dropped while its close emission was armed.
     pub(super) fn record_abnormal_session_close(&self, close_cause: SessionCloseCause) {
-        let reason = match close_cause {
-            SessionCloseCause::TransportError => SessionPoolCloseReason::TransportError,
-            SessionCloseCause::SessionShutdown => SessionPoolCloseReason::SessionShutdown,
-            SessionCloseCause::NodeShutdown => SessionPoolCloseReason::NodeShutdown,
-            SessionCloseCause::AttachClosed => SessionPoolCloseReason::AttachClosed,
-            SessionCloseCause::Healthy
-            | SessionCloseCause::Broken
-            | SessionCloseCause::BadSession => SessionPoolCloseReason::BadSession,
+        // An abnormal record drop with no terminal cause recorded closes as bad_session.
+        let reason = match cause_close_reason(close_cause) {
+            Some(reason) => reason,
+            None => SessionPoolCloseReason::BadSession,
         };
         self.metrics.session_pool_session_closed(reason);
         self.update_session_pool_gauges();
@@ -934,6 +931,20 @@ impl SessionPoolInner {
     }
 }
 
+/// Close reason implied by a recorded close cause; `None` only for `Healthy`.
+fn cause_close_reason(close_cause: SessionCloseCause) -> Option<SessionPoolCloseReason> {
+    match close_cause {
+        SessionCloseCause::Healthy => None,
+        SessionCloseCause::Broken | SessionCloseCause::BadSession => {
+            Some(SessionPoolCloseReason::BadSession)
+        }
+        SessionCloseCause::TransportError => Some(SessionPoolCloseReason::TransportError),
+        SessionCloseCause::SessionShutdown => Some(SessionPoolCloseReason::SessionShutdown),
+        SessionCloseCause::NodeShutdown => Some(SessionPoolCloseReason::NodeShutdown),
+        SessionCloseCause::AttachClosed => Some(SessionPoolCloseReason::AttachClosed),
+    }
+}
+
 fn session_close_reason(
     settings: &SessionPoolSettings,
     use_count: u64,
@@ -941,23 +952,8 @@ fn session_close_reason(
     last_used: Instant,
     close_cause: SessionCloseCause,
 ) -> Option<SessionPoolCloseReason> {
-    match close_cause {
-        SessionCloseCause::Healthy => {}
-        SessionCloseCause::Broken | SessionCloseCause::BadSession => {
-            return Some(SessionPoolCloseReason::BadSession);
-        }
-        SessionCloseCause::TransportError => {
-            return Some(SessionPoolCloseReason::TransportError);
-        }
-        SessionCloseCause::SessionShutdown => {
-            return Some(SessionPoolCloseReason::SessionShutdown);
-        }
-        SessionCloseCause::NodeShutdown => {
-            return Some(SessionPoolCloseReason::NodeShutdown);
-        }
-        SessionCloseCause::AttachClosed => {
-            return Some(SessionPoolCloseReason::AttachClosed);
-        }
+    if let Some(reason) = cause_close_reason(close_cause) {
+        return Some(reason);
     }
     if settings.item_usage_limit > 0 && use_count >= settings.item_usage_limit {
         return Some(SessionPoolCloseReason::UsageLimit);

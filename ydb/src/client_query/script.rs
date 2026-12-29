@@ -49,10 +49,8 @@ pub struct ExecuteScriptBuilder<'a> {
 macro_rules! with_name_for_script_builder {
     () => {
         /// Give the operation an application-chosen name for the named query
-        /// metric series; see [`crate::CallBuilder::with_name`] for the series list
-        /// and the naming and validation rules. Malformed-name warnings are rate limited
-        /// process-wide to one per second; the next warning includes the number
-        /// suppressed.
+        /// metric series; see [`crate::CallBuilder::with_name`] for the series list,
+        /// naming and validation rules, and warning rate limiting.
         pub fn with_name(mut self, query_name: impl Into<Cow<'static, str>>) -> Self {
             self.opts.query_name = Some(query_name.into());
             self

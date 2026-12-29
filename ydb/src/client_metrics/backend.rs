@@ -19,9 +19,14 @@ pub trait Histogram: Send + Sync {
 }
 
 /// Unit of values recorded into a metric.
+///
+/// `Count` is dimensionless and also covers OpenTelemetry count units expressed
+/// as annotations (such as `{session}` or `{operation}`), which have no separate
+/// variant in this enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(feature = "force-exhaustive-all"), non_exhaustive)]
 pub enum MetricUnit {
+    /// A dimensionless count (including `{session}` or `{operation}` annotated counts).
     Count,
     Seconds,
     Bytes,
@@ -211,5 +216,7 @@ mod noop {
 }
 
 pub(crate) use noop::NoopMetricsBackend;
+/// Bare handle constructors re-exported only for unit tests (test-only by design;
+/// production code uses `NoopMetricsBackend`).
 #[cfg(test)]
 pub(crate) use noop::{noop_counter, noop_gauge, noop_histogram};

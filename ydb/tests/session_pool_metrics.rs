@@ -671,7 +671,7 @@ async fn attach_stream_close_reasons_are_reported() -> YdbResult<()> {
                 "transport_error",
             ),
             u64::from(close_reason == "transport_error"),
-            "a terminal YDB session status must close as bad_session"
+            "non-transport session closes must not increment transport_error"
         );
         assert_eq!(
             counter_value_with_label(

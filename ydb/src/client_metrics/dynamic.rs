@@ -21,6 +21,12 @@ use super::backend::{CounterHandle, GaugeHandle, HistogramHandle};
 // therefore uses `()`, while stream messages use the direction index.
 type GrpcMethodCache<K, H> = HashMap<Arc<str>, HashMap<K, H>>;
 
+/// Per-recorder handle cache by `(service, method, leaf_key)`.
+///
+/// Not separately capacity-bounded: the set of gRPC service/method pairs called by
+/// the SDK is closed, and leaf keys come from closed label sets (`GrpcCode`, stream
+/// direction index, or `()`). A first-seen entry costs only two `Arc` clones plus
+/// one write-lock map insert on the miss path.
 pub(crate) struct GrpcPathCache<K, H> {
     services: HashMap<Arc<str>, GrpcMethodCache<K, H>>,
 }
@@ -86,8 +92,10 @@ pub(crate) struct QueryOperationSeries {
 pub(crate) struct QueryTransactionHandles {
     pub(crate) transaction_name: Arc<str>,
     pub(crate) terminal: OnceLock<QueryTerminalHandles>,
+    /// Test-only hook run before every `query_terminal_handles` call (ahead of
+    /// `OnceLock::get_or_init`, on cache hits too) to interleave concurrent callers.
     #[cfg(test)]
-    pub(crate) before_terminal_registration: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) before_terminal_handles: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Keyed by `QueryOperation::index()`; an operation that never runs inside the
     /// transaction never registers its series.
     pub(crate) operations: RwLock<HashMap<QueryOperationKey, Arc<QueryOperationSeries>>>,
@@ -208,21 +216,21 @@ where
 }
 
 /// Cached handle lookup with a borrowed key on both hit and double-check paths.
+/// The owned key is cloned only after both lookups miss.
 pub(crate) fn cached<K, Q, H>(
     cache: &RwLock<HashMap<K, H>>,
     key: &Q,
-    owned_key: impl FnOnce() -> K,
     build: impl FnOnce() -> H,
 ) -> H
 where
     K: Borrow<Q> + Eq + Hash,
-    Q: Eq + Hash + ?Sized,
+    Q: ToOwned<Owned = K> + Eq + Hash + ?Sized,
     H: Clone,
 {
     cached_in(
         cache,
         key,
-        owned_key,
+        || key.to_owned(),
         |map, key| map.get(key).cloned(),
         |map, key, handle| {
             map.insert(key, handle);
@@ -235,18 +243,17 @@ where
 pub(crate) fn cached_aggregated<K, Q, H>(
     cache: &RwLock<EndpointSeriesCache<HashMap<K, H>>>,
     key: &Q,
-    owned_key: impl FnOnce() -> K,
     build: impl FnOnce() -> H,
 ) -> H
 where
     K: Borrow<Q> + Eq + Hash,
-    Q: Eq + Hash + ?Sized,
+    Q: ToOwned<Owned = K> + Eq + Hash + ?Sized,
     H: Clone,
 {
     cached_in(
         cache,
         key,
-        owned_key,
+        || key.to_owned(),
         |cache, key| cache.aggregated.get(key).cloned(),
         |cache, key, handle| {
             cache.aggregated.insert(key, handle);
@@ -332,17 +339,16 @@ pub(crate) fn cached_with_partition<K, Q, H>(
     cache: &RwLock<EndpointSeriesCache<HashMap<K, H>>>,
     partition: Option<&EndpointPartition<HashMap<K, H>>>,
     key: &Q,
-    owned_key: impl FnOnce() -> K,
     build: impl FnOnce() -> H,
 ) -> H
 where
     K: Borrow<Q> + Eq + Hash,
-    Q: Eq + Hash + ?Sized,
+    Q: ToOwned<Owned = K> + Eq + Hash + ?Sized,
     H: Clone,
 {
     match partition {
-        Some(partition) => cached(partition, key, owned_key, build),
-        None => cached_aggregated(cache, key, owned_key, build),
+        Some(partition) => cached(partition, key, build),
+        None => cached_aggregated(cache, key, build),
     }
 }
 
@@ -378,23 +384,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_arc_str_hit_uses_borrowed_lookup_without_constructing_an_owned_key() {
+    fn cached_in_hit_uses_borrowed_lookup_without_constructing_an_owned_key() {
         let cache = RwLock::new(HashMap::<Arc<str>, CounterHandle>::new());
-        let first = cached(
+        let get = |map: &HashMap<Arc<str>, CounterHandle>, key: &str| map.get(key).cloned();
+        let insert =
+            |map: &mut HashMap<Arc<str>, CounterHandle>, key: Arc<str>, value: CounterHandle| {
+                map.insert(key, value);
+            };
+        let first = cached_in(
             &cache,
             "shared-service",
             || Arc::from("shared-service"),
+            get,
+            insert,
             crate::client_metrics::backend::noop_counter,
         );
 
         let key_constructed = std::sync::atomic::AtomicBool::new(false);
-        let second = cached(
+        let second = cached_in(
             &cache,
             "shared-service",
             || {
                 key_constructed.store(true, std::sync::atomic::Ordering::SeqCst);
                 Arc::from("shared-service")
             },
+            get,
+            insert,
             || panic!("a cache hit must not build another handle"),
         );
 
@@ -433,15 +448,10 @@ mod tests {
 
         let handles: Vec<_> = (0..5)
             .map(|_| {
-                cached(
-                    &cache,
-                    &7,
-                    || 7,
-                    || {
-                        registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        crate::client_metrics::backend::noop_counter()
-                    },
-                )
+                cached(&cache, &7, || {
+                    registrations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::client_metrics::backend::noop_counter()
+                })
             })
             .collect();
 

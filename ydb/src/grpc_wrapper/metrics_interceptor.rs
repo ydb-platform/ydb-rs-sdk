@@ -197,6 +197,9 @@ macro_rules! define_grpc_codes {
         }
 
         impl GrpcCode {
+            #[cfg(test)]
+            pub(crate) const ALL: [Self; [$(stringify!($variant)),+].len()] = [$(Self::$variant),+];
+
             pub(crate) fn as_label(self) -> &'static str {
                 match self {
                     $(Self::$variant => $label),+
@@ -271,11 +274,13 @@ fn grpc_status_from_http_status(status: http::StatusCode) -> GrpcCode {
     }
 }
 
+/// Maximum canonical path pairs retained process-wide (documented as 256 in
+/// `examples/metrics/README.md`).
 const GRPC_PATH_CACHE_CAPACITY: usize = 256;
 
-/// Bounded process-wide cache of canonical path label values.
 type CanonicalGrpcPath = (Arc<str>, Arc<str>);
 
+/// Bounded process-wide cache of canonical path label values.
 struct PathCache {
     entries: RwLock<HashMap<String, CanonicalGrpcPath>>,
 }
@@ -296,10 +301,14 @@ impl PathCache {
     }
 }
 
+const UNKNOWN_GRPC_LABEL: &str = "unknown";
+/// Fallback path used before the generated client supplies the request path.
+pub(crate) const UNKNOWN_GRPC_PATH: &str = "/unknown/unknown";
+
 fn parse_uncached_grpc_path(path: &str) -> (Arc<str>, Arc<str>) {
     let mut segments = path.trim_start_matches('/').split('/').rev();
-    let method = segments.next().unwrap_or("unknown");
-    let service = segments.next().unwrap_or("unknown");
+    let method = segments.next().unwrap_or(UNKNOWN_GRPC_LABEL);
+    let service = segments.next().unwrap_or(UNKNOWN_GRPC_LABEL);
     (Arc::from(service), Arc::from(method))
 }
 
@@ -314,7 +323,6 @@ fn parse_grpc_path_with_cache(cache: &PathCache, path: &str) -> (Arc<str>, Arc<s
         return hit;
     }
 
-    let parsed = parse_uncached_grpc_path(path);
     let mut entries = cache
         .entries
         .write()
@@ -323,7 +331,11 @@ fn parse_grpc_path_with_cache(cache: &PathCache, path: &str) -> (Arc<str>, Arc<s
     if let Some(hit) = entries.get(path) {
         return hit.clone();
     }
+    // Parse only on a confirmed miss, after both the read hit and write-lock double-check.
+    let parsed = parse_uncached_grpc_path(path);
     if entries.len() >= GRPC_PATH_CACHE_CAPACITY {
+        // At capacity, return uncached labels instead of evicting cached hot paths:
+        // cache cardinality stays bounded and previously cached paths keep hits.
         return parsed;
     }
     entries.insert(path.to_string(), parsed.clone());
@@ -1182,5 +1194,40 @@ mod tests {
             GrpcCode::from(tonic::Code::from_bytes(b"99")),
             GrpcCode::Unknown
         );
+    }
+
+    #[test]
+    fn grpc_code_as_label_matches_all_canonical_labels() {
+        let expected_labels = [
+            "ok",
+            "cancelled",
+            "unknown",
+            "invalid_argument",
+            "deadline_exceeded",
+            "not_found",
+            "already_exists",
+            "permission_denied",
+            "resource_exhausted",
+            "failed_precondition",
+            "aborted",
+            "out_of_range",
+            "unimplemented",
+            "internal",
+            "unavailable",
+            "data_loss",
+            "unauthenticated",
+        ];
+        assert_eq!(GrpcCode::ALL.len(), expected_labels.len());
+        let actual_labels: Vec<&str> = GrpcCode::ALL.into_iter().map(GrpcCode::as_label).collect();
+        assert_eq!(actual_labels, expected_labels);
+        for label in actual_labels {
+            assert!(
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "grpc_code label {label:?} must be snake_case"
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::grpc_wrapper::metrics_interceptor;
 use itertools::enumerate;
 use std::any::Any;
 use std::fmt::{Debug, Display, Formatter};
@@ -59,12 +60,13 @@ impl InterceptedChannel {
                 self.readiness_started.get_or_insert_with(Instant::now);
                 if let Some(started) = self.readiness_started.take() {
                     // The generated client has not supplied the request path yet.
-                    let (service, method) =
-                        super::metrics_interceptor::parse_grpc_path("/unknown/unknown");
+                    let (service, method) = metrics_interceptor::parse_grpc_path(
+                        metrics_interceptor::UNKNOWN_GRPC_PATH,
+                    );
                     self.endpoint_context.metrics.grpc_request(
                         &service,
                         &method,
-                        super::metrics_interceptor::GrpcCode::Unavailable,
+                        metrics_interceptor::GrpcCode::Unavailable,
                         started.elapsed(),
                     );
                 }

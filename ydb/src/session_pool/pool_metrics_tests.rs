@@ -29,11 +29,7 @@ fn gauge(recorder: &TestRecorder, name: &str, state: &str) -> f64 {
 }
 
 fn close_count(recorder: &TestRecorder, reason: &str) -> u64 {
-    let name = if matches!(reason, "usage_limit" | "max_age" | "pool_full") {
-        "ydb.query.session.retired"
-    } else {
-        "ydb.query.session.closed"
-    };
+    let name = crate::client_metrics::test_recorder::session_pool_close_family(reason);
     recorder.counter_value_with_label(name, "reason", reason)
 }
 
@@ -49,9 +45,11 @@ async fn wait_for_pending(recorder: &TestRecorder) {
 
 fn assert_pending_refresh_is_idempotent(recorder: &TestRecorder) {
     let observations = recorder.gauge_observations("ydb.query.session.acquire.pending");
-    let tail = observations
-        .get(observations.len().saturating_sub(3)..)
-        .expect("pending wait and two final refreshes must be recorded");
+    assert!(
+        observations.len() >= 3,
+        "pending wait and two final refreshes must be recorded, got {observations:?}"
+    );
+    let tail = &observations[observations.len() - 3..];
     assert_eq!(
         tail,
         &[1.0, 0.0, 0.0],
@@ -170,9 +168,49 @@ async fn acquire_return_and_drop_keep_gauges_in_sync() {
     let limit = 4;
     let (pool, recorder) = bench_pool(SessionPoolSettings::new().with_limit(limit));
 
+    let idle_obs_before = recorder
+        .gauge_observations_with_label("ydb.query.session.count", "ydb.query.session.state", "idle")
+        .len();
+    let used_obs_before = recorder
+        .gauge_observations_with_label("ydb.query.session.count", "ydb.query.session.state", "used")
+        .len();
+    let first_lease = pool.acquire_explicit().await.expect("first acquire");
+    first_lease.return_to_pool();
+    let reused_lease = pool.acquire_explicit().await.expect("reuse acquire");
+    drop(reused_lease);
+    let idle_obs = recorder.gauge_observations_with_label(
+        "ydb.query.session.count",
+        "ydb.query.session.state",
+        "idle",
+    );
+    let used_obs = recorder.gauge_observations_with_label(
+        "ydb.query.session.count",
+        "ydb.query.session.state",
+        "used",
+    );
+    // Pin exact observation tails, not only final sums: idle reuse emits 1.0 -> 0.0
+    // and the abnormal drop leaves used at a single 1.0 -> 0.0 without double-counting.
+    assert_eq!(
+        &idle_obs[idle_obs_before..],
+        &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        "idle observations must show one return to idle and one reuse without extra increments"
+    );
+    assert_eq!(
+        &used_obs[used_obs_before..],
+        &[0.0, 1.0, 1.0, 0.0, 1.0, 0.0],
+        "used observations must end at 0.0 after one reuse and one abnormal drop"
+    );
+
     let mut held = Vec::new();
-    let mut ledger = Ledger::default();
-    let mut acquire_calls = 0u64;
+    let mut ledger = Ledger {
+        idle: 0.0,
+        active: 0.0,
+        closed_pool_full: 0,
+        closed_bad: 1,
+        closed_shutdown: 0,
+        created: 1,
+    };
+    let mut acquire_calls = 2u64;
     let mut rng = StdRng::seed_from_u64(42);
     for _step in 0..200 {
         match rng.gen_range(0..3) {
@@ -315,19 +353,23 @@ async fn acquire_timeout_counts_timeout_and_clears_pending() {
     let _ = lease;
 }
 
-#[tokio::test]
-async fn pending_gauge_tracks_waiters_while_blocked() {
+type PendingWaiter = tokio::task::JoinHandle<crate::YdbResult<SessionPoolLease>>;
+
+async fn lease_with_pending_waiter() -> (
+    SessionPool,
+    Arc<TestRecorder>,
+    SessionPoolLease,
+    PendingWaiter,
+) {
     let (pool, recorder) = bench_pool(
         SessionPoolSettings::new()
             .with_limit(1)
             .with_acquire_timeout(Duration::from_secs(10)),
     );
-
     let lease = pool
         .acquire_explicit()
         .await
         .expect("first acquire on empty pool must succeed");
-
     let waiter_pool = pool.clone();
     let waiter = tokio::spawn(async move { waiter_pool.acquire_explicit().await });
 
@@ -337,6 +379,33 @@ async fn pending_gauge_tracks_waiters_while_blocked() {
         1.0,
         "a blocked acquirer must be visible in the pending gauge"
     );
+    (pool, recorder, lease, waiter)
+}
+
+fn assert_waiter_outcome_recorded(pool: &SessionPool, recorder: &TestRecorder, outcome: &str) {
+    assert_eq!(
+        recorder.gauge_value("ydb.query.session.acquire.pending"),
+        0.0,
+        "pending gauge must clear after the waiter finishes"
+    );
+    assert_eq!(
+        recorder
+            .counter_value_with_label("ydb.query.session.acquire.completed", "result", outcome,),
+        1,
+        "the waiter outcome must be recorded once as {outcome}"
+    );
+    assert_eq!(
+        recorder.counter_value("ydb.query.session.acquire.completed"),
+        2,
+        "successful first acquire and finished waiter must each be recorded once"
+    );
+    assert_pending_refresh_is_idempotent(recorder);
+    assert_gauges_match_stats(pool, recorder);
+}
+
+#[tokio::test]
+async fn pending_gauge_tracks_waiters_while_blocked() {
+    let (pool, recorder, lease, waiter) = lease_with_pending_waiter().await;
 
     // Returning the first lease unblocks the waiter.
     lease.return_to_pool();
@@ -355,81 +424,32 @@ async fn pending_gauge_tracks_waiters_while_blocked() {
 
 #[tokio::test]
 async fn cancelled_acquire_records_cancelled_and_clears_pending() {
-    let (pool, recorder) = bench_pool(
-        SessionPoolSettings::new()
-            .with_limit(1)
-            .with_acquire_timeout(Duration::from_secs(10)),
-    );
-    let _lease = pool.acquire_explicit().await.expect("first acquire");
-    let waiter = tokio::spawn({
-        let pool = pool.clone();
-        async move { pool.acquire_explicit().await }
-    });
+    let (pool, recorder, _lease, waiter) = lease_with_pending_waiter().await;
 
-    wait_for_pending(&recorder).await;
-    assert_eq!(
-        recorder.gauge_value("ydb.query.session.acquire.pending"),
-        1.0
-    );
     waiter.abort();
     let error = waiter.await.err().expect("waiter task must be cancelled");
     assert!(error.is_cancelled());
 
-    assert_eq!(
-        recorder.gauge_value("ydb.query.session.acquire.pending"),
-        0.0
-    );
-    assert_eq!(
-        recorder.counter_value_with_label(
-            "ydb.query.session.acquire.completed",
-            "result",
-            "cancelled"
-        ),
-        1,
-        "dropping the acquire future must record one cancelled outcome"
-    );
-    assert_eq!(
-        recorder.counter_value("ydb.query.session.acquire.completed"),
-        2,
-        "successful and cancelled acquires must each be recorded exactly once"
-    );
-    assert_pending_refresh_is_idempotent(&recorder);
-    assert_gauges_match_stats(&pool, &recorder);
+    assert_waiter_outcome_recorded(&pool, &recorder, "cancelled");
 }
 
 #[tokio::test]
 async fn closed_acquire_records_error_and_clears_pending() {
-    let (pool, recorder) = bench_pool(
-        SessionPoolSettings::new()
-            .with_limit(1)
-            .with_acquire_timeout(Duration::from_secs(10)),
-    );
-    let lease = pool.acquire_explicit().await.expect("first acquire");
-    let waiter = tokio::spawn({
-        let pool = pool.clone();
-        async move { pool.acquire_explicit().await }
-    });
+    let (pool, recorder, lease, waiter) = lease_with_pending_waiter().await;
 
-    wait_for_pending(&recorder).await;
     pool.close_acquires_for_metrics_tests();
     let error = waiter
         .await
         .expect("waiter task must not panic")
         .err()
         .expect("closing the semaphore must fail the waiting acquire");
+    assert!(
+        matches!(&error, crate::YdbError::Transport(message) if message.contains("session pool closed")),
+        "closed pool must surface Transport(\"session pool closed\"), got {error:?}"
+    );
     assert!(error.to_string().contains("session pool closed"));
 
-    assert_eq!(
-        recorder.counter_value_with_label("ydb.query.session.acquire.completed", "result", "error"),
-        1,
-        "a closed acquire must be recorded once as an error"
-    );
-    assert_eq!(
-        recorder.gauge_value("ydb.query.session.acquire.pending"),
-        0.0
-    );
-    assert_pending_refresh_is_idempotent(&recorder);
-    assert_gauges_match_stats(&pool, &recorder);
+    assert_waiter_outcome_recorded(&pool, &recorder, "error");
 
     lease.return_to_pool();
     assert_gauges_match_stats(&pool, &recorder);

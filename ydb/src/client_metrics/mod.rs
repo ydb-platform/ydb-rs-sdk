@@ -42,6 +42,14 @@ impl<'a> QueryLabels<'a> {
 /// SDK-owned driver name label key with its dedicated builder setter.
 pub(crate) const DRIVER_NAME_LABEL_KEY: &str = "driver_name";
 
+/// Metric names and operation label values shared by pre-registered and lazy series.
+pub(crate) const CLIENT_RETRY_DURATION_METRIC: &str = "ydb.client.retry.duration";
+pub(crate) const CLIENT_OPERATION_DURATION_METRIC: &str = "ydb.client.operation.duration";
+pub(crate) const SESSION_POOL_COUNT_METRIC: &str = "ydb.query.session.count";
+pub(crate) const OPERATION_NAME_LABEL_KEY: &str = "operation.name";
+pub(crate) const OPERATION_NAME_EXECUTE_QUERY: &str = "ExecuteQuery";
+pub(crate) const OPERATION_NAME_RETRY_TRANSACTION: &str = "RetryTransaction";
+
 /// Label keys owned by SDK metric series and rejected as user static labels.
 pub(crate) const RESERVED_METRIC_LABEL_KEYS: &[&str] = &[
     DRIVER_NAME_LABEL_KEY,
@@ -54,7 +62,7 @@ pub(crate) const RESERVED_METRIC_LABEL_KEYS: &[&str] = &[
     "result",
     "reason",
     "database",
-    "operation.name",
+    OPERATION_NAME_LABEL_KEY,
     "query.operation",
     "ydb.query.session.pool.name",
     "ydb.query.session.state",
@@ -157,78 +165,49 @@ impl SessionPoolAcquireResult {
     }
 }
 
-/// Why a session was closed or retired from the pool.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SessionPoolCloseReason {
-    PoolIdleTimeout,
-    UsageLimit,
-    MaxAge,
-    PoolFull,
-    BadSession,
-    PoolGracefulShutdown,
-    TransportError,
-    SessionShutdown,
-    NodeShutdown,
-    AttachClosed,
+macro_rules! define_session_pool_close_reasons {
+    ($( $variant:ident => ($index:literal, $label:literal, $metric:literal) ),+ $(,)?) => {
+        /// Why a session was closed or retired from the pool.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum SessionPoolCloseReason {
+            $($variant),+
+        }
+
+        impl SessionPoolCloseReason {
+            /// Number of label values across the disjoint closed and retired families.
+            pub(crate) const LABEL_COUNT: usize = [$($index),+].len();
+            pub(crate) const METRIC_NAMES: [&'static str; Self::LABEL_COUNT] = [$($metric),+];
+            /// Label values in [`Self::index`] order.
+            pub(crate) const LABELS: [&'static str; Self::LABEL_COUNT] = [$($label),+];
+
+            pub(crate) fn index(self) -> usize {
+                match self {
+                    $(Self::$variant => $index),+
+                }
+            }
+
+            /// Label of the value; used by the test recorder (production code indexes
+            /// the pre-registered handle arrays via [`Self::index`]).
+            #[cfg(test)]
+            pub(crate) fn as_label(self) -> &'static str {
+                Self::LABELS[self.index()]
+            }
+        }
+    };
 }
 
-impl SessionPoolCloseReason {
-    /// Number of label values across the disjoint closed and retired families.
-    pub(crate) const LABEL_COUNT: usize = 10;
-
-    pub(crate) const METRIC_NAMES: [&'static str; Self::LABEL_COUNT] = [
-        "ydb.query.session.closed",
-        "ydb.query.session.retired",
-        "ydb.query.session.retired",
-        "ydb.query.session.retired",
-        "ydb.query.session.closed",
-        "ydb.query.session.closed",
-        "ydb.query.session.closed",
-        "ydb.query.session.closed",
-        "ydb.query.session.closed",
-        "ydb.query.session.closed",
-    ];
-
-    /// Label values in [`Self::index`] order.
-    pub(crate) const LABELS: [&'static str; Self::LABEL_COUNT] = [
-        "pool_idle_timeout",
-        "usage_limit",
-        "max_age",
-        "pool_full",
-        "bad_session",
-        "pool_graceful_shutdown",
-        "transport_error",
-        "session_shutdown",
-        "node_shutdown",
-        "attach_closed",
-    ];
-
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::PoolIdleTimeout => 0,
-            Self::UsageLimit => 1,
-            Self::MaxAge => 2,
-            Self::PoolFull => 3,
-            Self::BadSession => 4,
-            Self::PoolGracefulShutdown => 5,
-            Self::TransportError => 6,
-            Self::SessionShutdown => 7,
-            Self::NodeShutdown => 8,
-            Self::AttachClosed => 9,
-        }
-    }
-
-    /// Label of the value; used by the test recorder (production code indexes
-    /// the pre-registered handle arrays via [`Self::index`]).
-    #[cfg(test)]
-    pub(crate) fn as_label(self) -> &'static str {
-        Self::LABELS[self.index()]
-    }
-
-    #[cfg(test)]
-    pub(crate) fn metric_name(self) -> &'static str {
-        Self::METRIC_NAMES[self.index()]
-    }
+// One table drives enum variants, indices, labels, and closed/retired family names.
+define_session_pool_close_reasons! {
+    PoolIdleTimeout => (0, "pool_idle_timeout", "ydb.query.session.closed"),
+    UsageLimit => (1, "usage_limit", "ydb.query.session.retired"),
+    MaxAge => (2, "max_age", "ydb.query.session.retired"),
+    PoolFull => (3, "pool_full", "ydb.query.session.retired"),
+    BadSession => (4, "bad_session", "ydb.query.session.closed"),
+    PoolGracefulShutdown => (5, "pool_graceful_shutdown", "ydb.query.session.closed"),
+    TransportError => (6, "transport_error", "ydb.query.session.closed"),
+    SessionShutdown => (7, "session_shutdown", "ydb.query.session.closed"),
+    NodeShutdown => (8, "node_shutdown", "ydb.query.session.closed"),
+    AttachClosed => (9, "attach_closed", "ydb.query.session.closed"),
 }
 
 /// Why an AttachSession listener terminated
@@ -309,7 +288,7 @@ impl QueryOperation {
         match self {
             Self::ExecuteScript => "ExecuteScript",
             Self::FetchScriptResults => "FetchScriptResults",
-            _ => "ExecuteQuery",
+            _ => OPERATION_NAME_EXECUTE_QUERY,
         }
     }
 
@@ -459,7 +438,7 @@ pub(crate) trait MetricsRecorder: Send + Sync {
     fn client_transaction_exec_counter(&self) -> &CounterHandle;
     fn client_transaction_commit_counter(&self) -> &CounterHandle;
     fn client_transaction_rollback_counter(&self) -> &CounterHandle;
-    fn client_row_query_time_histogram(&self) -> &HistogramHandle;
+    fn client_retry_duration(&self) -> &HistogramHandle;
     fn client_transaction_row_query_time_histogram(&self) -> &HistogramHandle;
 
     /// Drop SDK-owned dynamic handles for an endpoint removed by discovery.
@@ -591,6 +570,10 @@ enum GrpcEndpointDetail {
 }
 
 impl DefaultMetricsRecorder {
+    /// Default recorder with an empty `MetricsTarget` (`endpoint=""`, `database=""`).
+    /// Used by `ConnectionPool::default()` and internal/test components without a
+    /// concrete target: empty strings are ordinary label values and never panic,
+    /// while `ClientBuilder` builds its recorder via `from_parts_with_target`.
     pub(crate) fn new() -> Self {
         Self::from_parts(None, Vec::new(), None)
     }
@@ -654,7 +637,7 @@ impl DefaultMetricsRecorder {
                 transaction_name: Arc::from(canonical),
                 terminal: Default::default(),
                 #[cfg(test)]
-                before_terminal_registration: None,
+                before_terminal_handles: None,
                 operations: Default::default(),
                 errors: Default::default(),
             })
@@ -666,7 +649,7 @@ impl DefaultMetricsRecorder {
         handles: &'a dynamic::QueryTransactionHandles,
     ) -> &'a dynamic::QueryTerminalHandles {
         #[cfg(test)]
-        if let Some(hook) = &handles.before_terminal_registration {
+        if let Some(hook) = &handles.before_terminal_handles {
             hook();
         }
         handles.terminal.get_or_init(|| {
@@ -685,11 +668,11 @@ impl DefaultMetricsRecorder {
             });
             let duration_labels = names::with_transaction_name(
                 self.names
-                    .client_operation_labels("RetryTransaction", Vec::new()),
+                    .client_operation_labels(OPERATION_NAME_RETRY_TRANSACTION, Vec::new()),
                 canonical,
             );
             let duration = self.names.histogram(
-                "ydb.client.retry.duration",
+                CLIENT_RETRY_DURATION_METRIC,
                 MetricUnit::Seconds,
                 names::QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
                 &duration_labels,
@@ -702,63 +685,51 @@ impl DefaultMetricsRecorder {
         })
     }
 
-    fn query_operation_handles(
-        &self,
-        transaction_name: &str,
-    ) -> Arc<dynamic::QueryTransactionHandles> {
-        self.query_transaction_handles(transaction_name)
-    }
-
     fn query_operation_series(
         &self,
         handles: &dynamic::QueryTransactionHandles,
         operation: QueryOperation,
     ) -> Arc<dynamic::QueryOperationSeries> {
         let operation_index = operation.index();
-        dynamic::cached(
-            &handles.operations,
-            &operation_index,
-            || operation_index,
-            || {
-                let labels = |dynamic: Vec<MetricLabel>| {
-                    names::with_transaction_name(
-                        self.names.query_operation_labels(operation, dynamic),
-                        &handles.transaction_name,
-                    )
-                };
-                Arc::new(dynamic::QueryOperationSeries {
-                    operations_total: std::array::from_fn(|result| {
-                        self.names.counter(
-                            "ydb.query.operation.completed",
-                            MetricUnit::Count,
-                            names::QUERY_OPERATIONS_TOTAL_DESCRIPTION,
-                            &labels(vec![MetricLabel::new(
-                                "result",
-                                names::QUERY_RESULT_LABELS[result],
-                            )]),
-                        )
-                    }),
-                    duration: self.names.histogram(
-                        "ydb.query.operation.duration",
-                        MetricUnit::Seconds,
-                        names::QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION,
-                        &labels(Vec::new()),
-                    ),
-                    result_rows: self.names.histogram(
-                        "ydb.query.operation.result.rows",
+        dynamic::cached(&handles.operations, &operation_index, || {
+            let labels = |dynamic: Vec<MetricLabel>| {
+                names::with_transaction_name(
+                    self.names.query_operation_labels(operation, dynamic),
+                    &handles.transaction_name,
+                )
+            };
+            Arc::new(dynamic::QueryOperationSeries {
+                operations_total: std::array::from_fn(|result| {
+                    self.names.counter(
+                        "ydb.query.operation.completed",
                         MetricUnit::Count,
-                        names::QUERY_RESULT_ROWS_DESCRIPTION,
-                        &labels(Vec::new()),
-                    ),
-                    result_bytes: self.names.histogram(
-                        "ydb.query.operation.result.bytes",
-                        MetricUnit::Bytes,
-                        names::QUERY_RESULT_BYTES_DESCRIPTION,
-                        &labels(Vec::new()),
-                    ),
-                })
-            },
-        )
+                        names::QUERY_OPERATIONS_TOTAL_DESCRIPTION,
+                        &labels(vec![MetricLabel::new(
+                            "result",
+                            names::QUERY_RESULT_LABELS[result],
+                        )]),
+                    )
+                }),
+                duration: self.names.histogram(
+                    "ydb.query.operation.duration",
+                    MetricUnit::Seconds,
+                    names::QUERY_OPERATION_DURATION_SECONDS_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+                result_rows: self.names.histogram(
+                    "ydb.query.operation.result.rows",
+                    MetricUnit::Count,
+                    names::QUERY_RESULT_ROWS_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+                result_bytes: self.names.histogram(
+                    "ydb.query.operation.result.bytes",
+                    MetricUnit::Bytes,
+                    names::QUERY_RESULT_BYTES_DESCRIPTION,
+                    &labels(Vec::new()),
+                ),
+            })
+        })
     }
 
     fn transaction_name_labels(
@@ -774,8 +745,8 @@ impl DefaultMetricsRecorder {
         transaction_name: Option<&str>,
         query_name: &str,
     ) -> Arc<dynamic::QueryNamedHandles> {
-        let operations = transaction_name.map(|name| self.query_operation_handles(name));
-        let transaction_name = operations
+        let transaction_handles = transaction_name.map(|name| self.query_transaction_handles(name));
+        let transaction_name = transaction_handles
             .as_ref()
             .map_or("", |handles| handles.transaction_name.as_ref());
         let canonical = query_names::canonical_query_name(query_name);
@@ -897,8 +868,8 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         &self.names.client_transaction_rollback_counter
     }
 
-    fn client_row_query_time_histogram(&self) -> &HistogramHandle {
-        &self.names.client_row_query_time_histogram
+    fn client_retry_duration(&self) -> &HistogramHandle {
+        &self.names.client_retry_duration
     }
 
     fn client_transaction_row_query_time_histogram(&self) -> &HistogramHandle {
@@ -968,7 +939,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         duration: Duration,
     ) {
         if let Some(transaction_name) = transaction_name {
-            let handles = self.query_operation_handles(transaction_name);
+            let handles = self.query_transaction_handles(transaction_name);
             let series = self.query_operation_series(&handles, operation);
             series.operations_total[usize::from(!ok)].increment(1);
             series.duration.record(duration.as_secs_f64());
@@ -988,42 +959,14 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     ) {
         let key = (operation.index(), status_code);
         if let Some(transaction_name) = transaction_name {
-            let handles = self.query_operation_handles(transaction_name);
-            dynamic::cached(
-                &handles.errors,
-                &key,
-                || key,
-                || {
-                    let labels = names::with_transaction_name(
-                        self.names.query_operation_labels(
-                            operation,
-                            vec![MetricLabel::new("status_code", status_code)],
-                        ),
-                        &handles.transaction_name,
-                    );
-                    self.names.counter(
-                        "ydb.query.operation.failed",
-                        MetricUnit::Count,
-                        names::QUERY_ERRORS_TOTAL_DESCRIPTION,
-                        &labels,
-                    )
-                },
-            )
-            .increment(1);
-            return;
-        }
-
-        dynamic::cached(
-            &self.names.dynamic.query_errors,
-            &key,
-            || key,
-            || {
+            let handles = self.query_transaction_handles(transaction_name);
+            dynamic::cached(&handles.errors, &key, || {
                 let labels = names::with_transaction_name(
                     self.names.query_operation_labels(
                         operation,
                         vec![MetricLabel::new("status_code", status_code)],
                     ),
-                    "",
+                    &handles.transaction_name,
                 );
                 self.names.counter(
                     "ydb.query.operation.failed",
@@ -1031,8 +974,26 @@ impl MetricsRecorder for DefaultMetricsRecorder {
                     names::QUERY_ERRORS_TOTAL_DESCRIPTION,
                     &labels,
                 )
-            },
-        )
+            })
+            .increment(1);
+            return;
+        }
+
+        dynamic::cached(&self.names.dynamic.query_errors, &key, || {
+            let labels = names::with_transaction_name(
+                self.names.query_operation_labels(
+                    operation,
+                    vec![MetricLabel::new("status_code", status_code)],
+                ),
+                "",
+            );
+            self.names.counter(
+                "ydb.query.operation.failed",
+                MetricUnit::Count,
+                names::QUERY_ERRORS_TOTAL_DESCRIPTION,
+                &labels,
+            )
+        })
         .increment(1);
     }
 
@@ -1044,7 +1005,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         bytes: u64,
     ) {
         if let Some(transaction_name) = transaction_name {
-            let handles = self.query_operation_handles(transaction_name);
+            let handles = self.query_transaction_handles(transaction_name);
             let series = self.query_operation_series(&handles, operation);
             series.result_rows.record(rows as f64);
             series.result_bytes.record(bytes as f64);
@@ -1071,7 +1032,7 @@ impl MetricsRecorder for DefaultMetricsRecorder {
 
         self.names.query_transactions_total[result.index()].increment(1);
         self.names
-            .query_transaction_duration_seconds
+            .query_transaction_retry_duration
             .record(duration.as_secs_f64());
     }
 
@@ -1079,34 +1040,9 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         if let Some(transaction_name) = transaction_name {
             let handles = self.query_transaction_handles(transaction_name);
             let terminal = self.query_terminal_handles(&handles);
-            dynamic::cached(
-                &terminal.retries,
-                status_code,
-                || status_code,
-                || {
-                    let labels = self.transaction_name_labels(
-                        &handles.transaction_name,
-                        vec![MetricLabel::new("status_code", status_code)],
-                    );
-                    self.names.counter(
-                        "ydb.query.transaction.retry.started",
-                        MetricUnit::Count,
-                        names::QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION,
-                        &labels,
-                    )
-                },
-            )
-            .increment(1);
-            return;
-        }
-
-        dynamic::cached(
-            &self.names.dynamic.query_tx_retries,
-            status_code,
-            || status_code,
-            || {
+            dynamic::cached(&terminal.retries, &status_code, || {
                 let labels = self.transaction_name_labels(
-                    "",
+                    &handles.transaction_name,
                     vec![MetricLabel::new("status_code", status_code)],
                 );
                 self.names.counter(
@@ -1115,8 +1051,21 @@ impl MetricsRecorder for DefaultMetricsRecorder {
                     names::QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION,
                     &labels,
                 )
-            },
-        )
+            })
+            .increment(1);
+            return;
+        }
+
+        dynamic::cached(&self.names.dynamic.query_tx_retries, &status_code, || {
+            let labels = self
+                .transaction_name_labels("", vec![MetricLabel::new("status_code", status_code)]);
+            self.names.counter(
+                "ydb.query.transaction.retry.started",
+                MetricUnit::Count,
+                names::QUERY_TRANSACTION_RETRIES_TOTAL_DESCRIPTION,
+                &labels,
+            )
+        })
         .increment(1);
     }
 
@@ -1129,27 +1078,22 @@ impl MetricsRecorder for DefaultMetricsRecorder {
     ) {
         let handles = self.query_named_handles(transaction_name, query_name);
         let result = usize::from(!ok);
-        dynamic::cached(
-            &handles.operations,
-            &result,
-            || result,
-            || {
-                let labels = self.query_name_labels(
-                    &handles.transaction_name,
-                    &handles.query_name,
-                    vec![MetricLabel::new(
-                        "result",
-                        names::QUERY_RESULT_LABELS[result],
-                    )],
-                );
-                self.names.counter(
-                    "ydb.query.named.operation.completed",
-                    MetricUnit::Count,
-                    names::QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION,
-                    &labels,
-                )
-            },
-        )
+        dynamic::cached(&handles.operations, &result, || {
+            let labels = self.query_name_labels(
+                &handles.transaction_name,
+                &handles.query_name,
+                vec![MetricLabel::new(
+                    "result",
+                    names::QUERY_RESULT_LABELS[result],
+                )],
+            );
+            self.names.counter(
+                "ydb.query.named.operation.completed",
+                MetricUnit::Count,
+                names::QUERY_NAMED_OPERATIONS_TOTAL_DESCRIPTION,
+                &labels,
+            )
+        })
         .increment(1);
         handles.duration.record(duration.as_secs_f64());
     }
@@ -1161,24 +1105,19 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         status_code: &'static str,
     ) {
         let handles = self.query_named_handles(transaction_name, query_name);
-        dynamic::cached(
-            &handles.errors,
-            status_code,
-            || status_code,
-            || {
-                let labels = self.query_name_labels(
-                    &handles.transaction_name,
-                    &handles.query_name,
-                    vec![MetricLabel::new("status_code", status_code)],
-                );
-                self.names.counter(
-                    "ydb.query.named.operation.failed",
-                    MetricUnit::Count,
-                    names::QUERY_NAMED_ERRORS_TOTAL_DESCRIPTION,
-                    &labels,
-                )
-            },
-        )
+        dynamic::cached(&handles.errors, &status_code, || {
+            let labels = self.query_name_labels(
+                &handles.transaction_name,
+                &handles.query_name,
+                vec![MetricLabel::new("status_code", status_code)],
+            );
+            self.names.counter(
+                "ydb.query.named.operation.failed",
+                MetricUnit::Count,
+                names::QUERY_NAMED_ERRORS_TOTAL_DESCRIPTION,
+                &labels,
+            )
+        })
         .increment(1);
     }
 
@@ -1218,7 +1157,6 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
             self.partitions()
                 .map(|partitions| &partitions.grpc_connections),
             &state.index(),
-            || state.index(),
             || {
                 let labels = self.grpc_labels(vec![MetricLabel::new("state", state.as_label())]);
                 self.names.gauge(
@@ -1238,7 +1176,6 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
             self.partitions()
                 .map(|partitions| &partitions.grpc_connection_establish),
             &ok,
-            || ok,
             || {
                 let labels = self.grpc_labels(vec![MetricLabel::new(
                     "result",
@@ -1315,7 +1252,6 @@ impl GrpcEndpointMetrics for DefaultGrpcEndpointMetrics {
                 &self.names.dynamic.grpc.grpc_errors,
                 self.partitions().map(|partitions| &partitions.grpc_errors),
                 &grpc_code,
-                || grpc_code,
                 || {
                     let labels =
                         self.grpc_labels(vec![MetricLabel::new("grpc_code", grpc_code.as_label())]);
@@ -1368,7 +1304,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn ep(value: &str) -> Arc<str> {
+    fn arc_key(value: &str) -> Arc<str> {
         Arc::from(value)
     }
 
@@ -1618,22 +1554,22 @@ mod tests {
         .with_metrics_detail(MetricsDetail::Endpoints);
 
         recorder
-            .grpc_endpoint(&ep("host:2135"))
+            .grpc_endpoint(&arc_key("host:2135"))
             .grpc_connections_add(GrpcConnectionState::Active, 1.0);
         recorder
-            .grpc_endpoint(&ep("host:2135"))
+            .grpc_endpoint(&arc_key("host:2135"))
             .grpc_connection_establish(true, Duration::from_millis(1));
-        recorder.grpc_endpoint(&ep("host:2135")).grpc_request(
-            &ep("Ydb.Query.V1.QueryService"),
-            &ep("ExecuteQuery"),
+        recorder.grpc_endpoint(&arc_key("host:2135")).grpc_request(
+            &arc_key("Ydb.Query.V1.QueryService"),
+            &arc_key("ExecuteQuery"),
             crate::grpc_wrapper::metrics_interceptor::GrpcCode::Ok,
             Duration::from_millis(1),
         );
         recorder
-            .grpc_endpoint(&ep("host:2135"))
+            .grpc_endpoint(&arc_key("host:2135"))
             .grpc_stream_message(
-                &ep("Ydb.Query.V1.QueryService"),
-                &ep("ExecuteQuery"),
+                &arc_key("Ydb.Query.V1.QueryService"),
+                &arc_key("ExecuteQuery"),
                 StreamDirection::Sent,
             );
         recorder.query_operation_error(None, QueryOperation::Exec, "ABORTED");
@@ -1905,13 +1841,24 @@ mod tests {
 
     #[test]
     fn full_metric_catalog_matches_otel_mapping_without_legacy_names() {
+        assert_eq!(
+            QueryOperation::ExecuteScript.operation_name(),
+            "ExecuteScript"
+        );
+        assert_eq!(
+            QueryOperation::FetchScriptResults.operation_name(),
+            "FetchScriptResults"
+        );
+        assert_eq!(QueryOperation::Exec.operation_name(), "ExecuteQuery");
+        assert_eq!(QueryOperation::Explain.operation_name(), "ExecuteQuery");
+
         let capture = Arc::new(CaptureRecorder::default());
         let recorder = DefaultMetricsRecorder::from_parts(
             None,
             Vec::new(),
             Some(Arc::clone(&capture) as Arc<dyn MetricsBackend>),
         );
-        emit_all_grpc_families(&recorder, &ep("host:2135"));
+        emit_all_grpc_families(&recorder, &arc_key("host:2135"));
         recorder.query_operation_error(None, QueryOperation::Exec, "ABORTED");
         recorder.query_transaction_retry(None, "ABORTED");
         recorder.query_named_operation(None, "named", true, Duration::from_millis(1));
@@ -2186,14 +2133,14 @@ mod tests {
         let capture = Arc::new(CaptureRecorder::default());
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
-        recorder.grpc_endpoint(&ep("ep:2135")).grpc_request(
-            &ep("service"),
-            &ep("method"),
+        recorder.grpc_endpoint(&arc_key("ep:2135")).grpc_request(
+            &arc_key("service"),
+            &arc_key("method"),
             GrpcCode::Ok,
             Duration::from_millis(1),
         );
         recorder
-            .grpc_endpoint(&ep("ep:2135"))
+            .grpc_endpoint(&arc_key("ep:2135"))
             .grpc_connection_establish(true, Duration::from_millis(1));
         recorder.query_named_operation(None, "named", true, Duration::from_millis(1));
         recorder.query_named_operation_result(None, "named", 1, 1);
@@ -2238,7 +2185,7 @@ mod tests {
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
 
-        for endpoint in ["r3-basic-a:2135", "r3-basic-b:2135"].map(ep) {
+        for endpoint in ["r3-basic-a:2135", "r3-basic-b:2135"].map(arc_key) {
             emit_all_grpc_families(&recorder, &endpoint);
         }
 
@@ -2277,10 +2224,10 @@ mod tests {
                 .with_metrics_detail(MetricsDetail::Endpoints);
 
         for index in 0..ENDPOINT_CARDINALITY {
-            let endpoint = ep(&format!("r10e-endpoint-{index}:2135"));
+            let endpoint = arc_key(&format!("r10e-endpoint-{index}:2135"));
             recorder.grpc_endpoint(&endpoint).grpc_request(
-                &ep("ydb.api.v1.QueryService"),
-                &ep("ExecuteQuery"),
+                &arc_key("ydb.api.v1.QueryService"),
+                &arc_key("ExecuteQuery"),
                 GrpcCode::Ok,
                 Duration::from_millis(1),
             );
@@ -2326,14 +2273,14 @@ mod tests {
 
     fn emit_bound_grpc_families(metrics: &dyn GrpcEndpointMetrics) {
         metrics.grpc_request(
-            &ep("ydb.api.v1.QueryService"),
-            &ep("ExecuteQuery"),
+            &arc_key("ydb.api.v1.QueryService"),
+            &arc_key("ExecuteQuery"),
             GrpcCode::Unavailable,
             Duration::from_millis(1),
         );
         metrics.grpc_stream_message(
-            &ep("ydb.api.v1.QueryService"),
-            &ep("ExecuteQuery"),
+            &arc_key("ydb.api.v1.QueryService"),
+            &arc_key("ExecuteQuery"),
             StreamDirection::Received,
         );
         metrics.grpc_connections_add(GrpcConnectionState::Active, 1.0);
@@ -2356,8 +2303,8 @@ mod tests {
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>)
                 .with_metrics_detail(MetricsDetail::Endpoints);
 
-        let removed = ep("removed:2135");
-        let retained = ep("retained:2135");
+        let removed = arc_key("removed:2135");
+        let retained = arc_key("retained:2135");
         emit_all_grpc_families(&recorder, &removed);
         emit_all_grpc_families(&recorder, &retained);
         recorder.grpc_remove_endpoint(&removed);
@@ -2379,7 +2326,7 @@ mod tests {
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>)
                 .with_metrics_detail(MetricsDetail::Endpoints);
-        let endpoint = ep("removed-during-rpc:2135");
+        let endpoint = arc_key("removed-during-rpc:2135");
         let bound = recorder.grpc_endpoint(&endpoint);
         emit_bound_grpc_families(bound.as_ref());
         recorder.grpc_remove_endpoint(&endpoint);
@@ -2408,7 +2355,7 @@ mod tests {
         let capture = Arc::new(CaptureRecorder::default());
         let recorder =
             DefaultMetricsRecorder::with_backend(Arc::clone(&capture) as Arc<dyn MetricsBackend>);
-        let removed = ep("removed:2135");
+        let removed = arc_key("removed:2135");
 
         emit_all_grpc_families(&recorder, &removed);
         recorder.grpc_remove_endpoint(&removed);
@@ -2431,9 +2378,9 @@ mod tests {
                 .with_metrics_detail(MetricsDetail::Endpoints);
 
         for _ in 0..5 {
-            recorder.grpc_endpoint(&ep("ep-1:2135")).grpc_request(
-                &ep("ydb.api.v1.TableService"),
-                &ep("ExecuteDataQuery"),
+            recorder.grpc_endpoint(&arc_key("ep-1:2135")).grpc_request(
+                &arc_key("ydb.api.v1.TableService"),
+                &arc_key("ExecuteDataQuery"),
                 GrpcCode::Ok,
                 Duration::from_millis(2),
             );
@@ -2448,9 +2395,9 @@ mod tests {
         assert_eq!(capture.count("ydb.grpc.client.errors"), 0);
 
         // A different endpoint is a new series: one more registration each.
-        recorder.grpc_endpoint(&ep("ep-2:2135")).grpc_request(
-            &ep("ydb.api.v1.TableService"),
-            &ep("ExecuteDataQuery"),
+        recorder.grpc_endpoint(&arc_key("ep-2:2135")).grpc_request(
+            &arc_key("ydb.api.v1.TableService"),
+            &arc_key("ExecuteDataQuery"),
             GrpcCode::Ok,
             Duration::from_millis(2),
         );
@@ -2459,9 +2406,9 @@ mod tests {
 
         // Known combinations stay cached; emissions keep flowing.
         for _ in 0..5 {
-            recorder.grpc_endpoint(&ep("ep-1:2135")).grpc_request(
-                &ep("ydb.api.v1.TableService"),
-                &ep("ExecuteDataQuery"),
+            recorder.grpc_endpoint(&arc_key("ep-1:2135")).grpc_request(
+                &arc_key("ydb.api.v1.TableService"),
+                &arc_key("ExecuteDataQuery"),
                 GrpcCode::Ok,
                 Duration::from_millis(2),
             );
@@ -2481,12 +2428,14 @@ mod tests {
                 let recorder = Arc::clone(&recorder);
                 scope.spawn(move || {
                     for _ in 0..10 {
-                        recorder.grpc_endpoint(&ep("ep-race:2135")).grpc_request(
-                            &ep("ydb.api.v1.TableService"),
-                            &ep("ExecuteDataQuery"),
-                            GrpcCode::Ok,
-                            Duration::from_millis(1),
-                        );
+                        recorder
+                            .grpc_endpoint(&arc_key("ep-race:2135"))
+                            .grpc_request(
+                                &arc_key("ydb.api.v1.TableService"),
+                                &arc_key("ExecuteDataQuery"),
+                                GrpcCode::Ok,
+                                Duration::from_millis(1),
+                            );
                     }
                 });
             }
@@ -2508,15 +2457,15 @@ mod tests {
                 .with_metrics_detail(MetricsDetail::Endpoints),
         );
 
-        recorder.grpc_endpoint(&ep("ep:2135")).grpc_request(
-            &ep("ydb.api.v1.QueryService"),
-            &ep("ExecuteQuery"),
+        recorder.grpc_endpoint(&arc_key("ep:2135")).grpc_request(
+            &arc_key("ydb.api.v1.QueryService"),
+            &arc_key("ExecuteQuery"),
             GrpcCode::Ok,
             Duration::from_millis(5),
         );
-        recorder.grpc_endpoint(&ep("ep:2135")).grpc_request(
-            &ep("ydb.api.v1.QueryService"),
-            &ep("ExecuteQuery"),
+        recorder.grpc_endpoint(&arc_key("ep:2135")).grpc_request(
+            &arc_key("ydb.api.v1.QueryService"),
+            &arc_key("ExecuteQuery"),
             GrpcCode::Unavailable,
             Duration::from_millis(7),
         );
@@ -2539,20 +2488,22 @@ mod tests {
             Some("ep:2135")
         );
 
-        recorder.grpc_endpoint(&ep("ep:2135")).grpc_stream_message(
-            &ep("ydb.api.v1.QueryService"),
-            &ep("ExecuteQuery"),
-            StreamDirection::Sent,
-        );
+        recorder
+            .grpc_endpoint(&arc_key("ep:2135"))
+            .grpc_stream_message(
+                &arc_key("ydb.api.v1.QueryService"),
+                &arc_key("ExecuteQuery"),
+                StreamDirection::Sent,
+            );
         assert_eq!(test.counter_value("ydb.grpc.client.stream.messages"), 1);
 
         recorder
-            .grpc_endpoint(&ep("ep:2135"))
+            .grpc_endpoint(&arc_key("ep:2135"))
             .grpc_connections_add(GrpcConnectionState::Active, 1.0);
         assert_eq!(test.active_grpc_connections(), 1.0);
 
         recorder
-            .grpc_endpoint(&ep("ep:2135"))
+            .grpc_endpoint(&arc_key("ep:2135"))
             .grpc_connection_establish(true, Duration::from_millis(10));
         assert_eq!(
             test.histogram_count("ydb.grpc.client.connection.establish.duration"),
@@ -2656,14 +2607,14 @@ mod tests {
             Arc::clone(&test) as Arc<dyn MetricsBackend>,
         ));
 
-        recorder.grpc_endpoint(&ep("ep")).grpc_request(
-            &ep("service"),
-            &ep("method"),
+        recorder.grpc_endpoint(&arc_key("ep")).grpc_request(
+            &arc_key("service"),
+            &arc_key("method"),
             GrpcCode::Ok,
             Duration::from_millis(5),
         );
         recorder
-            .grpc_endpoint(&ep("ep"))
+            .grpc_endpoint(&arc_key("ep"))
             .grpc_connection_establish(true, Duration::from_millis(10));
         recorder.session_pool_acquire(SessionPoolAcquireResult::Ok, Duration::from_millis(3));
         recorder.session_pool_session_create(Duration::from_millis(30));
@@ -2998,14 +2949,14 @@ mod tests {
         );
 
         let terminal_owner = recorder.query_transaction_handles("transfer");
-        let common_owner = recorder.query_operation_handles("transfer");
+        let common_owner = recorder.query_transaction_handles("transfer");
         assert!(Arc::ptr_eq(&terminal_owner, &common_owner));
         assert!(terminal_owner.terminal.get().is_some());
         assert_eq!(recorder.names.dynamic.query_handles.len(), 1);
     }
 
     #[test]
-    fn terminal_registration_after_root_eviction_keeps_label_and_observation() {
+    fn terminal_handles_after_root_eviction_keep_label_and_observation() {
         let test = Arc::new(crate::client_metrics::test_recorder::TestRecorder::new());
         let recorder = Arc::new(DefaultMetricsRecorder::with_backend(
             Arc::clone(&test) as Arc<dyn MetricsBackend>
@@ -3022,7 +2973,7 @@ mod tests {
                 Arc::new(dynamic::QueryTransactionHandles {
                     transaction_name: Arc::from("transfer"),
                     terminal: Default::default(),
-                    before_terminal_registration: Some(Arc::new(move || {
+                    before_terminal_handles: Some(Arc::new(move || {
                         registration_started.wait();
                         resume_registration.wait();
                     })),
@@ -3314,8 +3265,8 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.transaction_name.as_ref(), "__invalid__");
 
-        let first_operations = recorder.query_operation_handles("Bad-Transaction");
-        let second_operations = recorder.query_operation_handles("Other-Bad-Transaction");
+        let first_operations = recorder.query_transaction_handles("Bad-Transaction");
+        let second_operations = recorder.query_transaction_handles("Other-Bad-Transaction");
         assert!(Arc::ptr_eq(&first_operations, &second_operations));
         assert_eq!(first_operations.transaction_name.as_ref(), "__invalid__");
 
@@ -3488,7 +3439,7 @@ mod tests {
             self.counter_getter()
         }
 
-        fn client_row_query_time_histogram(&self) -> &HistogramHandle {
+        fn client_retry_duration(&self) -> &HistogramHandle {
             self.histogram_getter()
         }
 
@@ -3504,7 +3455,7 @@ mod tests {
 
         recorder.client_new_counter().increment(1);
         recorder.client_transaction_commit_counter().increment(1);
-        recorder.client_row_query_time_histogram().record(1.0);
+        recorder.client_retry_duration().record(1.0);
 
         assert_eq!(counting.accesses.load(Ordering::SeqCst), 3);
     }

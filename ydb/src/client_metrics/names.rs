@@ -8,7 +8,9 @@ use crate::client_metrics::backend::{
 };
 use crate::client_metrics::dynamic::DynamicCaches;
 use crate::client_metrics::{
-    DRIVER_NAME_LABEL_KEY, QueryOperation, QueryTransactionResult, SessionPoolAcquireResult,
+    CLIENT_OPERATION_DURATION_METRIC, CLIENT_RETRY_DURATION_METRIC, DRIVER_NAME_LABEL_KEY,
+    OPERATION_NAME_EXECUTE_QUERY, OPERATION_NAME_LABEL_KEY, OPERATION_NAME_RETRY_TRANSACTION,
+    QueryOperation, QueryTransactionResult, SESSION_POOL_COUNT_METRIC, SessionPoolAcquireResult,
     SessionPoolAttachStreamCloseReason, SessionPoolCloseReason,
 };
 
@@ -26,9 +28,9 @@ pub(crate) const QUERY_RESULT_ROWS_DESCRIPTION: &str = "ydb query result rows";
 pub(crate) const QUERY_RESULT_BYTES_DESCRIPTION: &str = "ydb query approximate result bytes";
 /// HELP text for `ydb.query.transaction.completed`.
 pub(crate) const QUERY_TRANSACTIONS_TOTAL_DESCRIPTION: &str = "ydb retried transactions by result";
-/// HELP text for `ydb.client.retry.duration`.
+/// HELP text for `ydb.client.retry.duration` (both non-transaction and transaction retries).
 pub(crate) const QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION: &str =
-    "ydb retried transaction duration including all attempts";
+    "ydb retry duration including all attempts";
 /// HELP text for `ydb.query.operation.failed`.
 pub(crate) const QUERY_ERRORS_TOTAL_DESCRIPTION: &str = "ydb query errors by operation and status";
 /// HELP text for `ydb.query.transaction.retry.started`.
@@ -97,6 +99,38 @@ impl MetricsTarget {
     }
 }
 
+fn client_operation_labels_for(
+    base: &[MetricLabel],
+    target: &MetricsTarget,
+    operation_name: &'static str,
+    dynamic: Vec<MetricLabel>,
+) -> Vec<MetricLabel> {
+    let mut labels = base.to_vec();
+    labels.push(MetricLabel::new("database", target.database.clone()));
+    labels.push(MetricLabel::new("endpoint", target.endpoint.clone()));
+    labels.push(MetricLabel::new(OPERATION_NAME_LABEL_KEY, operation_name));
+    labels.extend(dynamic);
+    labels
+}
+
+fn query_operation_labels_for(
+    base: &[MetricLabel],
+    operation: QueryOperation,
+    dynamic: Vec<MetricLabel>,
+) -> Vec<MetricLabel> {
+    let mut labels = base.to_vec();
+    labels.push(MetricLabel::new(
+        OPERATION_NAME_LABEL_KEY,
+        operation.operation_name(),
+    ));
+    labels.push(MetricLabel::new(
+        "query.operation",
+        QueryOperation::LABELS[operation.index()],
+    ));
+    labels.extend(dynamic);
+    labels
+}
+
 /// Append `transaction_name` after the static and operation-specific labels.
 pub(crate) fn with_transaction_name(
     mut labels: Vec<MetricLabel>,
@@ -153,7 +187,7 @@ pub(crate) struct MetricsNames {
     pub client_transaction_exec_counter: CounterHandle,
     pub client_transaction_commit_counter: CounterHandle,
     pub client_transaction_rollback_counter: CounterHandle,
-    pub client_row_query_time_histogram: HistogramHandle,
+    pub client_retry_duration: HistogramHandle,
     pub client_transaction_row_query_time_histogram: HistogramHandle,
     // Session pool series (closed enum label sets): handles are pre-registered
     // per enum value and indexed by the enum on the hot path, without macros
@@ -179,7 +213,7 @@ pub(crate) struct MetricsNames {
     pub query_result_rows: [HistogramHandle; QueryOperation::LABEL_COUNT],
     pub query_result_bytes: [HistogramHandle; QueryOperation::LABEL_COUNT],
     pub query_transactions_total: [CounterHandle; QueryTransactionResult::LABEL_COUNT],
-    pub query_transaction_duration_seconds: HistogramHandle,
+    pub query_transaction_retry_duration: HistogramHandle,
     /// Handle caches for the dynamic series (runtime string labels).
     pub dynamic: DynamicCaches,
     /// Static label prefix (driver name + extra labels), prepended to dynamic
@@ -221,25 +255,10 @@ impl MetricsNames {
             session_labels(vec![MetricLabel::new(name, value)])
         };
         let client_labels = |operation_name: &'static str, dynamic: Vec<MetricLabel>| {
-            let mut labels = base.to_vec();
-            labels.push(MetricLabel::new("database", target.database.clone()));
-            labels.push(MetricLabel::new("endpoint", target.endpoint.clone()));
-            labels.push(MetricLabel::new("operation.name", operation_name));
-            labels.extend(dynamic);
-            labels
+            client_operation_labels_for(base, &target, operation_name, dynamic)
         };
         let query_labels = |operation: QueryOperation, dynamic: Vec<MetricLabel>| {
-            let mut labels = base.to_vec();
-            labels.push(MetricLabel::new(
-                "operation.name",
-                operation.operation_name(),
-            ));
-            labels.push(MetricLabel::new(
-                "query.operation",
-                QueryOperation::LABELS[operation.index()],
-            ));
-            labels.extend(dynamic);
-            labels
+            query_operation_labels_for(base, operation, dynamic)
         };
         let backend_ref = backend.as_ref();
         Self {
@@ -313,30 +332,30 @@ impl MetricsNames {
                 "ydb client transaction rollback counter",
                 base,
             ),
-            client_row_query_time_histogram: histogram(
+            client_retry_duration: histogram(
                 backend_ref,
-                "ydb.client.retry.duration",
+                CLIENT_RETRY_DURATION_METRIC,
                 MetricUnit::Seconds,
-                "ydb non-transactional row query retry duration",
-                &client_labels("ExecuteQuery", Vec::new()),
+                QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
+                &client_labels(OPERATION_NAME_EXECUTE_QUERY, Vec::new()),
             ),
             client_transaction_row_query_time_histogram: histogram(
                 backend_ref,
-                "ydb.client.operation.duration",
+                CLIENT_OPERATION_DURATION_METRIC,
                 MetricUnit::Seconds,
                 "ydb interactive transaction row query attempt duration",
-                &client_labels("ExecuteQuery", Vec::new()),
+                &client_labels(OPERATION_NAME_EXECUTE_QUERY, Vec::new()),
             ),
             session_pool_sessions_idle: gauge(
                 backend_ref,
-                "ydb.query.session.count",
+                SESSION_POOL_COUNT_METRIC,
                 MetricUnit::Count,
                 SESSION_POOL_SESSIONS_DESCRIPTION,
                 &session_labeled("ydb.query.session.state", "idle"),
             ),
             session_pool_sessions_active: gauge(
                 backend_ref,
-                "ydb.query.session.count",
+                SESSION_POOL_COUNT_METRIC,
                 MetricUnit::Count,
                 SESSION_POOL_SESSIONS_DESCRIPTION,
                 &session_labeled("ydb.query.session.state", "used"),
@@ -475,12 +494,15 @@ impl MetricsNames {
                     ),
                 )
             }),
-            query_transaction_duration_seconds: histogram(
+            query_transaction_retry_duration: histogram(
                 backend_ref,
-                "ydb.client.retry.duration",
+                CLIENT_RETRY_DURATION_METRIC,
                 MetricUnit::Seconds,
                 QUERY_TRANSACTION_DURATION_SECONDS_DESCRIPTION,
-                &with_transaction_name(client_labels("RetryTransaction", Vec::new()), ""),
+                &with_transaction_name(
+                    client_labels(OPERATION_NAME_RETRY_TRANSACTION, Vec::new()),
+                    "",
+                ),
             ),
             dynamic: DynamicCaches::default(),
             base_labels: base.to_vec(),
@@ -502,12 +524,7 @@ impl MetricsNames {
         operation_name: &'static str,
         dynamic: Vec<MetricLabel>,
     ) -> Vec<MetricLabel> {
-        let mut labels = self.base_labels.clone();
-        labels.push(MetricLabel::new("database", self.target.database.clone()));
-        labels.push(MetricLabel::new("endpoint", self.target.endpoint.clone()));
-        labels.push(MetricLabel::new("operation.name", operation_name));
-        labels.extend(dynamic);
-        labels
+        client_operation_labels_for(&self.base_labels, &self.target, operation_name, dynamic)
     }
 
     pub(crate) fn query_operation_labels(
@@ -515,17 +532,7 @@ impl MetricsNames {
         operation: QueryOperation,
         dynamic: Vec<MetricLabel>,
     ) -> Vec<MetricLabel> {
-        let mut labels = self.base_labels.clone();
-        labels.push(MetricLabel::new(
-            "operation.name",
-            operation.operation_name(),
-        ));
-        labels.push(MetricLabel::new(
-            "query.operation",
-            QueryOperation::LABELS[operation.index()],
-        ));
-        labels.extend(dynamic);
-        labels
+        query_operation_labels_for(&self.base_labels, operation, dynamic)
     }
 
     pub(crate) fn counter(
@@ -600,8 +607,8 @@ mod prometheus_tests {
         metrics.client_new_counter.increment(1);
         metrics.session_pool_sessions_active.set(2.0);
         metrics.query_operations_total[QueryOperation::Exec.index()][0].increment(1);
-        metrics.client_row_query_time_histogram.record(0.1);
-        metrics.query_transaction_duration_seconds.record(0.25);
+        metrics.client_retry_duration.record(0.1);
+        metrics.query_transaction_retry_duration.record(0.25);
         metrics.query_transactions_total[QueryTransactionResult::Commit.index()].increment(1);
 
         let rendered = handle.render();
@@ -630,7 +637,7 @@ mod prometheus_tests {
             "# HELP ydb_query_session_count ydb session pool entries by state (idle, used)",
             "# HELP ydb_query_operation_completed ydb query operations by operation and result",
             "# HELP ydb_query_transaction_completed ydb retried transactions by result",
-            "# HELP ydb_client_retry_duration ydb retried transaction duration including all attempts",
+            "# HELP ydb_client_retry_duration ydb retry duration including all attempts",
             "ydb_client_driver_created{driver_name=\"exporter-test\"} 1",
             "ydb_query_session_count{driver_name=\"exporter-test\",ydb_query_session_pool_name=\"localhost:2136/local\",ydb_query_session_state=\"used\"} 2",
             "ydb_query_operation_completed{driver_name=\"exporter-test\",operation_name=\"ExecuteQuery\",query_operation=\"exec\",result=\"ok\",transaction_name=\"\"} 1",

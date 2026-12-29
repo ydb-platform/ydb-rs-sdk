@@ -18,7 +18,10 @@ use super::dynamic;
 const INVALID_QUERY_NAME: &str = "__invalid__";
 /// Maximum valid name length and the logging truncation threshold, in bytes.
 const MAX_QUERY_NAME_BYTES: usize = 64;
+/// Minimum interval between emitted warnings of one limiter, in milliseconds.
 const WARN_INTERVAL_MS: u64 = 1_000;
+/// Sentinel in the `now_ms` timestamp domain (`u64::MAX`) meaning "never warned";
+/// `warn_now_ms` never produces it, even on clock overflow.
 const NEVER_WARNED: u64 = u64::MAX;
 
 static WARN_EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -100,6 +103,10 @@ impl WarnLimiter {
         }
     }
 
+    /// Checks the rate limit at `now_ms` and mutates state via interior mutability:
+    /// on an allowed emission it advances `last_warn_ms` and resets `suppressed`,
+    /// returning the prior suppressed count; within a window it only increments
+    /// `suppressed` and returns `None`.
     fn should_warn(&self, now_ms: u64) -> Option<u64> {
         // These atomics publish no other data. Relaxed ordering is sufficient for
         // the CAS to select one emitter and for the counter's modification order.
@@ -136,14 +143,26 @@ fn warn_now_ms() -> u64 {
     if let Some(now_ms) = TEST_WARN_NOW_MS.with(Cell::get) {
         return now_ms;
     }
+    // Clamp to the largest timestamp below the sentinel so clock overflow cannot
+    // produce NEVER_WARNED (which would mark the limiter as never having warned).
     u64::try_from(WARN_EPOCH.elapsed().as_millis()).unwrap_or(NEVER_WARNED - 1)
 }
 
 /// Internal per-client capacity for logical transaction/query-name pairs, not
 /// a limit on accepted names.
 pub(crate) const DEFAULT_QUERY_HANDLE_CACHE_CAPACITY: usize = 1000;
+/// Reserved `query_name` key for a transaction root: `""` in `query_name` is always
+/// the root pair, while named query pairs have a non-empty `query_name`.
 const TRANSACTION_HANDLES_QUERY_NAME: &str = "";
+/// Ring probes per candidate during one eviction: two traversals cover one full
+/// round of second chances for every referenced candidate before eviction.
+const CLOCK_PROBES_PER_CANDIDATE: usize = 2;
 
+type QueryPairKey = (Arc<str>, Arc<str>);
+
+/// One cache pair: a root entry keyed by `(transaction_name, "")` populates
+/// `transaction` and leaves `named` unset; a named child keyed by a non-empty
+/// `query_name` populates `named` and leaves `transaction` unset.
 #[derive(Default)]
 struct QueryHandleCacheEntry {
     transaction: Option<Arc<dynamic::QueryTransactionHandles>>,
@@ -154,7 +173,7 @@ struct QueryHandleCacheEntry {
 #[derive(Default)]
 struct QueryHandleCacheInner {
     entries: HashMap<Arc<str>, HashMap<Arc<str>, QueryHandleCacheEntry>>,
-    order: VecDeque<(Arc<str>, Arc<str>)>,
+    order: VecDeque<QueryPairKey>,
 }
 
 #[cfg(test)]
@@ -220,6 +239,8 @@ impl QueryHandleCache {
         )
     }
 
+    // Unlike dynamic::cached_in, this cache also maintains CLOCK capacity eviction
+    // with reference bits and root protection, so cached_in's plain map insert does not fit.
     fn get_or_insert<H>(
         &self,
         transaction_name: &str,
@@ -228,19 +249,19 @@ impl QueryHandleCache {
         set: impl FnOnce(&mut QueryHandleCacheEntry, Arc<H>),
         build: impl FnOnce() -> Arc<H>,
     ) -> Arc<H> {
-        if let Some(entry) = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
-            .get(transaction_name)
-            .and_then(|queries| queries.get(query_name))
-            && let Some(handles) = get(entry)
         {
-            if !entry.referenced.load(Ordering::Relaxed) {
-                entry.referenced.store(true, Ordering::Relaxed);
+            let cache = self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = cache.get_entry(transaction_name, query_name)
+                && let Some(handles) = get(entry)
+            {
+                if !entry.referenced.load(Ordering::Relaxed) {
+                    entry.referenced.store(true, Ordering::Relaxed);
+                }
+                return handles;
             }
-            return handles;
         }
 
         let mut cache = self
@@ -251,10 +272,7 @@ impl QueryHandleCache {
         if let Some(hook) = &self.after_write_lock {
             hook(&mut cache, transaction_name, query_name);
         }
-        if let Some(entry) = cache
-            .entries
-            .get(transaction_name)
-            .and_then(|queries| queries.get(query_name))
+        if let Some(entry) = cache.get_entry(transaction_name, query_name)
             && let Some(handles) = get(entry)
         {
             if !entry.referenced.load(Ordering::Relaxed) {
@@ -263,11 +281,7 @@ impl QueryHandleCache {
             return handles;
         }
 
-        let new_pair = cache
-            .entries
-            .get(transaction_name)
-            .and_then(|queries| queries.get(query_name))
-            .is_none();
+        let new_pair = cache.get_entry(transaction_name, query_name).is_none();
         if new_pair
             && cache.order.len() >= self.capacity
             && !cache.evict_one(
@@ -369,6 +383,16 @@ impl QueryHandleCache {
 }
 
 impl QueryHandleCacheInner {
+    fn get_entry(
+        &self,
+        transaction_name: &str,
+        query_name: &str,
+    ) -> Option<&QueryHandleCacheEntry> {
+        self.entries
+            .get(transaction_name)
+            .and_then(|queries| queries.get(query_name))
+    }
+
     fn evict_one(&mut self, protected_transaction: Option<&str>) -> bool {
         // CLOCK instead of LRU keeps hits under a read lock: they only set an
         // atomic flag and never reorder the queue. One eviction grants at most
@@ -376,7 +400,7 @@ impl QueryHandleCacheInner {
         // A root with named children is protected, as is the root of a named pair
         // being inserted. Protected roots rotate without losing their reference bit.
         let candidates = self.order.len();
-        for _ in 0..=candidates.saturating_mul(2) {
+        for _ in 0..=candidates.saturating_mul(CLOCK_PROBES_PER_CANDIDATE) {
             let Some((transaction_name, query_name)) = self.order.pop_front() else {
                 return false;
             };
@@ -390,11 +414,12 @@ impl QueryHandleCacheInner {
                 self.order.push_back((transaction_name, query_name));
                 continue;
             }
-            let Some(entry) = self
-                .entries
-                .get_mut(transaction_name.as_ref())
-                .and_then(|queries| queries.get_mut(query_name.as_ref()))
-            else {
+            // `order` and `entries` are maintained together under one write lock;
+            // a stale queue key (if ever introduced) is safely dropped from CLOCK.
+            let Some(queries) = self.entries.get_mut(transaction_name.as_ref()) else {
+                continue;
+            };
+            let Some(entry) = queries.get_mut(query_name.as_ref()) else {
                 continue;
             };
             if entry.referenced.load(Ordering::Relaxed) {
@@ -403,13 +428,8 @@ impl QueryHandleCacheInner {
                 continue;
             }
 
-            let remove_transaction =
-                if let Some(queries) = self.entries.get_mut(transaction_name.as_ref()) {
-                    queries.remove(query_name.as_ref());
-                    queries.is_empty()
-                } else {
-                    false
-                };
+            queries.remove(query_name.as_ref());
+            let remove_transaction = queries.is_empty();
             if remove_transaction {
                 self.entries.remove(transaction_name.as_ref());
             }
@@ -427,18 +447,33 @@ pub(crate) fn canonical_query_name(name: &str) -> &str {
     canonical_query_name_at(name, warn_limiter_for(MetricNameKind::Query), warn_now_ms())
 }
 
-fn canonical_query_name_at<'a>(name: &'a str, limiter: &WarnLimiter, now_ms: u64) -> &'a str {
+/// Validates `name` and, when invalid, consults the limiter once. Returns `Ok(name)`
+/// for valid names, `Err(Some(suppressed))` when an invalid name should warn now,
+/// and `Err(None)` when an invalid name is rate-limited in this window.
+fn check_name_warning<'a>(
+    name: &'a str,
+    limiter: &WarnLimiter,
+    now_ms: u64,
+) -> Result<&'a str, Option<u64>> {
     if is_valid_query_name(name) {
-        return name;
+        return Ok(name);
     }
-    if let Some(suppressed) = limiter.should_warn(now_ms) {
-        tracing::warn!(
-            query_name = %query_name_for_log(name),
-            suppressed,
-            "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
-        );
+    Err(limiter.should_warn(now_ms))
+}
+
+fn canonical_query_name_at<'a>(name: &'a str, limiter: &WarnLimiter, now_ms: u64) -> &'a str {
+    match check_name_warning(name, limiter, now_ms) {
+        Ok(valid) => valid,
+        Err(Some(suppressed)) => {
+            tracing::warn!(
+                query_name = %query_name_for_log(name),
+                suppressed,
+                "invalid query name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
+            );
+            INVALID_QUERY_NAME
+        }
+        Err(None) => INVALID_QUERY_NAME,
     }
-    INVALID_QUERY_NAME
 }
 
 /// Canonical borrowed label for a transaction name, with process-wide rate-limited warnings.
@@ -454,17 +489,18 @@ pub(crate) fn canonical_transaction_name(name: &str) -> &str {
 }
 
 fn canonical_transaction_name_at<'a>(name: &'a str, limiter: &WarnLimiter, now_ms: u64) -> &'a str {
-    if is_valid_query_name(name) {
-        return name;
+    match check_name_warning(name, limiter, now_ms) {
+        Ok(valid) => valid,
+        Err(Some(suppressed)) => {
+            tracing::warn!(
+                transaction_name = %query_name_for_log(name),
+                suppressed,
+                "invalid transaction name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
+            );
+            INVALID_QUERY_NAME
+        }
+        Err(None) => INVALID_QUERY_NAME,
     }
-    if let Some(suppressed) = limiter.should_warn(now_ms) {
-        tracing::warn!(
-            transaction_name = %query_name_for_log(name),
-            suppressed,
-            "invalid transaction name: expected [a-z0-9_]{{1,64}}; using `{INVALID_QUERY_NAME}`; {suppressed} warning(s) suppressed"
-        );
-    }
-    INVALID_QUERY_NAME
 }
 
 /// Borrows names at the limit and truncates longer names at a UTF-8 boundary.
@@ -504,7 +540,7 @@ mod tests {
         Arc::new(dynamic::QueryTransactionHandles {
             transaction_name: Arc::from(name),
             terminal: Default::default(),
-            before_terminal_registration: None,
+            before_terminal_handles: None,
             operations: Default::default(),
             errors: Default::default(),
         })
@@ -622,6 +658,35 @@ mod tests {
         assert!(!cache.contains_transaction("first"));
         assert!(cache.contains_transaction("second"));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn query_handle_cache_referenced_root_survives_new_name_stream() {
+        let cache = QueryHandleCache::default();
+        let active = cache.transaction("active", || transaction_handles("active"));
+        // Mark the pair referenced on a read hit so CLOCK grants it a second chance.
+        assert!(Arc::ptr_eq(
+            &active,
+            &cache.transaction("active", || transaction_handles("active"))
+        ));
+
+        for index in 0..DEFAULT_QUERY_HANDLE_CACHE_CAPACITY {
+            cache.transaction(&format!("stream_{index}"), || transaction_handles("stream"));
+        }
+
+        assert_eq!(
+            cache.len(),
+            DEFAULT_QUERY_HANDLE_CACHE_CAPACITY,
+            "cache must stay within capacity after a full-cache stream of new names"
+        );
+        assert!(cache.contains("active", ""));
+        assert!(
+            Arc::ptr_eq(
+                &active,
+                &cache.transaction("active", || transaction_handles("active"))
+            ),
+            "referenced active root must survive a full stream of new names"
+        );
     }
 
     #[test]
@@ -879,20 +944,20 @@ mod tests {
         let limiter = WarnLimiter::new();
         assert_eq!(limiter.should_warn(0), Some(0));
         assert_eq!(limiter.should_warn(1), None);
-        assert_eq!(limiter.should_warn(999), None);
+        assert_eq!(limiter.should_warn(WARN_INTERVAL_MS - 1), None);
 
-        assert_eq!(limiter.should_warn(1_000), Some(2));
-        assert_eq!(limiter.should_warn(1_000), None);
-        assert_eq!(limiter.should_warn(2_000), Some(1));
+        assert_eq!(limiter.should_warn(WARN_INTERVAL_MS), Some(2));
+        assert_eq!(limiter.should_warn(WARN_INTERVAL_MS), None);
+        assert_eq!(limiter.should_warn(2 * WARN_INTERVAL_MS), Some(1));
     }
 
     #[test]
     fn warn_limiter_backward_clock_suppresses_without_underflow() {
         let limiter = WarnLimiter::new();
-        assert_eq!(limiter.should_warn(1_000), Some(0));
+        assert_eq!(limiter.should_warn(WARN_INTERVAL_MS), Some(0));
 
-        assert_eq!(limiter.should_warn(999), None);
-        assert_eq!(limiter.should_warn(2_000), Some(1));
+        assert_eq!(limiter.should_warn(WARN_INTERVAL_MS - 1), None);
+        assert_eq!(limiter.should_warn(2 * WARN_INTERVAL_MS), Some(1));
     }
 
     #[test]
@@ -901,8 +966,8 @@ mod tests {
         let warnings = warning_events(|| {
             canonical_query_name_at("Bad-Name", &limiter, 0);
             canonical_query_name_at("Other-Bad-Name", &limiter, 1);
-            canonical_query_name_at("Third-Bad-Name", &limiter, 999);
-            canonical_query_name_at("After-Window", &limiter, 1_000);
+            canonical_query_name_at("Third-Bad-Name", &limiter, WARN_INTERVAL_MS - 1);
+            canonical_query_name_at("After-Window", &limiter, WARN_INTERVAL_MS);
         });
 
         assert_eq!(warnings.len(), 2, "only the window boundaries must warn");
@@ -1023,7 +1088,7 @@ mod tests {
         );
         let emitted_with_first_group: u64 = decisions.into_iter().flatten().sum();
         let emitted_after_group = limiter
-            .should_warn(2_000)
+            .should_warn(2 * WARN_INTERVAL_MS)
             .expect("the next window must emit");
         assert_eq!(
             emitted_with_first_group + emitted_after_group,
@@ -1083,7 +1148,7 @@ mod tests {
         TEST_WARN_NOW_MS.with(|cell| cell.set(Some(now_ms)));
     }
 
-    fn observed_warning_tuples(warnings: &[RecordedWarning]) -> Vec<(&str, &str, Option<u64>)> {
+    fn warning_tuples(warnings: &[RecordedWarning]) -> Vec<(&str, &str, Option<u64>)> {
         warnings
             .iter()
             .map(|warning| {
@@ -1107,7 +1172,7 @@ mod tests {
         });
 
         assert_eq!(
-            observed_warning_tuples(&warnings),
+            warning_tuples(&warnings),
             vec![
                 (field_name, "Bad-Name", Some(0)),
                 (field_name, "After-Window-Name", Some(1)),
@@ -1134,7 +1199,7 @@ mod tests {
                 canonical_transaction_name("Bad-Transaction-0");
             });
             assert_eq!(
-                observed_warning_tuples(&warnings),
+                warning_tuples(&warnings),
                 vec![
                     ("query_name", "Bad-Query-0", Some(0)),
                     ("transaction_name", "Bad-Transaction-0", Some(0)),
@@ -1167,7 +1232,7 @@ mod tests {
                 first_fn(&first_input);
             });
             assert_eq!(
-                observed_warning_tuples(&first),
+                warning_tuples(&first),
                 vec![(first_field, first_input.as_str(), Some(0))]
             );
 
@@ -1177,7 +1242,7 @@ mod tests {
                 second_fn(&other_input);
             });
             assert_eq!(
-                observed_warning_tuples(&second),
+                warning_tuples(&second),
                 vec![(second_field, other_input.as_str(), Some(0))]
             );
         }

@@ -91,9 +91,16 @@ pub(super) struct AttachedSession {
     health: Arc<SessionHealth>,
 }
 
-/// Why a session became unusable, distinguishing transport errors (dial, RPC,
-/// transport status, or deadline errors surfaced from the attach stream) from
-/// other breaks for the close-reason metric.
+/// Why a session became unusable, distinguishing transport errors from other
+/// breaks for the close-reason metric.
+///
+/// `TransportError` (label `transport_error`) covers `YdbError::TransportDial`,
+/// `YdbError::Transport`, and `YdbError::TransportGRPCStatus` — including a server
+/// gRPC `Code::DeadlineExceeded` status surfaced from the attach stream. Other
+/// non-terminal causes (`AttachClosed`, `BadSession`, etc.) map to their own
+/// non-transport labels; in particular, non-transport `YdbError` variants such as
+/// client-side `DeadlineExceeded`, `InternalError`, and `Custom` from attach
+/// classification fall into `AttachClosed` (`attach_closed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionCloseCause {
     Healthy,
@@ -437,37 +444,7 @@ async fn listen_attach_stream(
                     error = %err,
                     "query session attach listener failed"
                 );
-                break match &err {
-                    YdbError::YdbStatusError(status) => {
-                        if matches!(
-                            StatusCode::try_from(status.operation_status),
-                            Ok(StatusCode::BadSession | StatusCode::SessionExpired)
-                        ) {
-                            (
-                                SessionPoolAttachStreamCloseReason::StreamClosed,
-                                TerminalCloseCause::BadSession,
-                            )
-                        } else {
-                            // A server status does not prove a transport failure or identify
-                            // the session itself as bad; only the attach closure is factual.
-                            (
-                                SessionPoolAttachStreamCloseReason::StreamClosed,
-                                TerminalCloseCause::AttachClosed,
-                            )
-                        }
-                    }
-                    YdbError::TransportDial(_)
-                    | YdbError::Transport(_)
-                    | YdbError::TransportGRPCStatus(_)
-                    | YdbError::DeadlineExceeded => (
-                        SessionPoolAttachStreamCloseReason::Error,
-                        TerminalCloseCause::TransportError,
-                    ),
-                    _ => (
-                        SessionPoolAttachStreamCloseReason::StreamClosed,
-                        TerminalCloseCause::AttachClosed,
-                    ),
-                };
+                break classify_attach_error(&err);
             }
             None => {
                 warn!(
@@ -485,6 +462,42 @@ async fn listen_attach_stream(
     finish_attach_stream_with_cause(&health, cause, || observer.attach_stream_closed(reason));
     if reason == SessionPoolAttachStreamCloseReason::NodeShutdown {
         observer.node_shutdown(&identity.node_uri);
+    }
+}
+
+fn classify_attach_error(
+    err: &YdbError,
+) -> (SessionPoolAttachStreamCloseReason, TerminalCloseCause) {
+    match err {
+        YdbError::YdbStatusError(status) => {
+            if matches!(
+                StatusCode::try_from(status.operation_status),
+                Ok(StatusCode::BadSession | StatusCode::SessionExpired)
+            ) {
+                (
+                    SessionPoolAttachStreamCloseReason::StreamClosed,
+                    TerminalCloseCause::BadSession,
+                )
+            } else {
+                // A server status does not prove a transport failure or identify
+                // the session itself as bad; only the attach closure is factual.
+                (
+                    SessionPoolAttachStreamCloseReason::StreamClosed,
+                    TerminalCloseCause::AttachClosed,
+                )
+            }
+        }
+        YdbError::TransportDial(_) | YdbError::Transport(_) | YdbError::TransportGRPCStatus(_) => (
+            SessionPoolAttachStreamCloseReason::Error,
+            TerminalCloseCause::TransportError,
+        ),
+        // Client-side deadlines (defensive here: the stream yields tonic statuses
+        // as TransportGRPCStatus) and other non-transport errors close the attach
+        // stream without claiming a transport failure.
+        _ => (
+            SessionPoolAttachStreamCloseReason::StreamClosed,
+            TerminalCloseCause::AttachClosed,
+        ),
     }
 }
 
@@ -587,6 +600,28 @@ mod tests {
             let health = SessionHealth::new();
             finish_attach_stream(&health, reason, || {});
             assert_eq!(format!("{:?}", health.close_cause()), expected_cause);
+        }
+
+        for (err, expected_reason, expected_cause) in [
+            (
+                YdbError::DeadlineExceeded,
+                SessionPoolAttachStreamCloseReason::StreamClosed,
+                TerminalCloseCause::AttachClosed,
+            ),
+            (
+                YdbError::Transport("connection reset".to_string()),
+                SessionPoolAttachStreamCloseReason::Error,
+                TerminalCloseCause::TransportError,
+            ),
+            (
+                YdbError::TransportGRPCStatus(Arc::new(tonic::Status::unavailable("unavailable"))),
+                SessionPoolAttachStreamCloseReason::Error,
+                TerminalCloseCause::TransportError,
+            ),
+        ] {
+            let (reason, cause) = classify_attach_error(&err);
+            assert_eq!(reason, expected_reason, "attach reason for {err}");
+            assert_eq!(cause as u8, expected_cause as u8, "close cause for {err}");
         }
     }
 

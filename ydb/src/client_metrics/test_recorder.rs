@@ -328,6 +328,18 @@ impl TestRecorder {
             .collect()
     }
 
+    /// Gauge values observed for one label value, e.g. `state=idle`.
+    pub fn gauge_observations_with_label(&self, name: &str, label: &str, value: &str) -> Vec<f64> {
+        self.inner
+            .states
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.name() == name && labels_contain(key, label, value))
+            .flat_map(|(_, state)| state.lock().unwrap().gauge_observations.clone())
+            .collect()
+    }
+
     /// Gauge value for `name` with a specific label value, e.g. `state=active`.
     pub fn gauge_value_with_label(&self, name: &str, label: &str, value: &str) -> f64 {
         self.inner
@@ -575,7 +587,7 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
         &self.noop.counter
     }
 
-    fn client_row_query_time_histogram(&self) -> &HistogramHandle {
+    fn client_retry_duration(&self) -> &HistogramHandle {
         &self.noop.histogram
     }
 
@@ -637,7 +649,8 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
     }
 
     fn session_pool_session_closed(&self, reason: crate::client_metrics::SessionPoolCloseReason) {
-        self.increment_counter_key(reason.metric_name(), &[("reason", reason.as_label())], 1);
+        let name = session_pool_close_family(reason.as_label());
+        self.increment_counter_key(name, &[("reason", reason.as_label())], 1);
     }
 
     fn session_pool_session_use(&self, duration: Duration) {
@@ -657,5 +670,14 @@ impl crate::client_metrics::MetricsRecorder for TestRecorder {
             &[("reason", reason.as_label())],
             1,
         );
+    }
+}
+
+/// Literal expected closed/retired family split, independent of production
+/// `METRIC_NAMES` so production family changes fail tests loudly.
+pub(crate) fn session_pool_close_family(reason_label: &str) -> &'static str {
+    match reason_label {
+        "usage_limit" | "max_age" | "pool_full" => "ydb.query.session.retired",
+        _ => "ydb.query.session.closed",
     }
 }

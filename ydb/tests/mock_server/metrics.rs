@@ -103,6 +103,8 @@ fn key(description: &MetricDescription, labels: &[MetricLabel]) -> metrics::Key 
         // Unlike metrics-exporter-prometheus, this test backend requires every
         // series in a family to have the same label keys. Preserve the canonical
         // non-transaction series by padding only its test-backend representation.
+        // The unpadded label set is pinned by unit test
+        // `default_recorder_registers_existing_series_with_labels` in src/client_metrics/mod.rs.
         labels.push(metrics::Label::new("transaction_name", ""));
     }
     metrics::Key::from_parts(prometheus_name(description.name()), labels)
