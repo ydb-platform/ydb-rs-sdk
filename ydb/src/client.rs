@@ -215,6 +215,91 @@ impl Client {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use crate::pub_traits::{Credentials, TokenInfo};
+    use crate::{ClientBuilder, YdbError, YdbResult};
+
+    struct ExpiringThenFailingCredentials {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Credentials for ExpiringThenFailingCredentials {
+        fn create_token(&self) -> YdbResult<TokenInfo> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(TokenInfo::token("initial-token".to_string()).with_renew(Instant::now()))
+            } else {
+                Err(YdbError::Custom("token renewal rejected".to_string()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_renewal_failure_in_auth_interceptor_records_no_transport_metrics()
+    -> YdbResult<()> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorder = crate::client_metrics::test_recorder::TestRecorder::new();
+        let client = ClientBuilder::new_from_connection_string(
+            "grpc://127.0.0.1:1/local?use_discovery=false",
+        )?
+        .with_credentials(ExpiringThenFailingCredentials {
+            calls: Arc::clone(&calls),
+        })
+        .with_metrics_recorder(recorder.clone())
+        .build()
+        .await?;
+
+        // The first token succeeded so build() completed without transport RPCs.
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 0);
+        assert_eq!(
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
+            0
+        );
+
+        // TokenCache::token() triggers background renewal once next_renew has passed
+        // and keeps returning the cached token until the background task publishes
+        // its result to the watch channel. Calling it directly avoids RPC traffic.
+        let token_cache = &client.credentials.token_cache;
+        let _ = token_cache.token();
+
+        // Wait until the failed renewal has published Err into the token cache, so
+        // the query below is rejected by AuthGrpcInterceptor before MetricsInterceptor.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while token_cache.token().is_ok() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background token renewal must publish the provider failure");
+
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+
+        let result = client
+            .query_client()
+            .exec("SELECT 42 AS val")
+            .timeout(Duration::from_secs(2))
+            .await;
+        assert!(
+            result.is_err(),
+            "query must fail when the token cache holds a provider error"
+        );
+
+        assert_eq!(recorder.counter_value("ydb.grpc.client.requests"), 0);
+        assert_eq!(recorder.counter_value("ydb.grpc.client.errors"), 0);
+        assert_eq!(
+            recorder.histogram_count("ydb.grpc.client.request.duration"),
+            0
+        );
+
+        Ok(())
+    }
+}
+
 pub(crate) fn spawn_discovery_cleanup(
     mut updates: futures_util::stream::BoxStream<'static, Arc<DiscoveryState>>,
     pool: std::sync::Weak<ConnectionPool<Simple>>,
