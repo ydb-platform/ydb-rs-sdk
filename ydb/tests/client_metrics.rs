@@ -1,7 +1,7 @@
 //! Mock-server tests for the existing client metrics: creation counters, static
 //! labels, operation counters, and row-query-time histograms.
 //!
-//! Each test injects an isolated `metrics_prometheus::Recorder` backed by its own
+//! Each test injects an isolated `PrometheusBackend` writing to its own
 //! private `prometheus::Registry` via `ClientBuilder::with_metrics_recorder`, so the
 //! tests run in parallel and never touch the process-global recorder.
 //! Custom static labels attached via `ClientBuilder::with_metrics_label(s)` are

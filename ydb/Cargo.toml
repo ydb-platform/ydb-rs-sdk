@@ -64,13 +64,12 @@ uuid = { version = "1.17.0", features = ["v4", "v7"] }
 ydb-grpc = { version = "0.2.2", path = "../ydb-grpc" }
 flate2 = "1.1.9"
 rayon = "1.10"
-metrics = { version = "0.24.6", optional = true }
+metrics = { version = "0.25.1", optional = true }
 
 [dev-dependencies]
 clap = { version = "=4.6.7", features = ["derive"] }
 num = "0.4"
 prometheus = "0.14.0"
-metrics-prometheus = "0.11.2"
 async_once = "0.2"
 bytes = "1.0"
 http-body-util = "0.1"
@@ -79,8 +78,8 @@ chrono = { version = "0.4", default-features = false, features = [
     "std",
 ] }
 lazy_static = "1.4"
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = [
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = [
     "http-listener",
 ] }
 mockall = "0.14"

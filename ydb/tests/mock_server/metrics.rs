@@ -1,17 +1,19 @@
 //! Shared helpers for mock-server metric tests: isolated recorder construction,
 //! client wiring, and registry assertions.
 //!
-//! Every test builds its own `prometheus::Registry` + `metrics_prometheus::Recorder`
+//! Every test builds its own `prometheus::Registry` + `PrometheusBackend`
 //! and injects it via `ClientBuilder::with_metrics_recorder`, so tests run in
 //! parallel and never touch the process-global recorder.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use metrics::Recorder as _;
-use prometheus::{Registry, proto::MetricFamily};
+use prometheus::{
+    GaugeVec, HistogramOpts, HistogramVec, IntCounterVec, Opts, Registry, proto::MetricFamily,
+};
 use ydb::{
-    Client, ClientBuilder, Counter, Gauge, Histogram, MetricDescription, MetricLabel, MetricUnit,
+    Client, ClientBuilder, Counter, Gauge, Histogram, MetricDescription, MetricLabel,
     MetricsBackend, MetricsDetail, YdbResult,
 };
 
@@ -35,34 +37,46 @@ pub async fn wait_for(mut condition: impl FnMut() -> bool) {
     .expect("condition was not met before the deadline");
 }
 
-/// Isolated recorder: a private registry plus the recorder bound to it.
-pub fn test_recorder() -> (Registry, metrics_prometheus::Recorder) {
+/// Isolated recorder: a private registry plus the backend bound to it.
+pub fn test_recorder() -> (Registry, PrometheusBackend) {
     let registry = Registry::new();
-    let recorder = metrics_prometheus::Recorder::builder()
-        .with_registry(&registry)
-        .build();
+    let recorder = PrometheusBackend {
+        registry: registry.clone(),
+        vectors: Arc::new(Mutex::new(VectorsByKind::default())),
+    };
     (registry, recorder)
 }
 
-pub struct PrometheusBackend(metrics_prometheus::Recorder);
+#[derive(Default)]
+struct VectorsByKind {
+    counters: HashMap<String, (Vec<String>, IntCounterVec)>,
+    gauges: HashMap<String, (Vec<String>, GaugeVec)>,
+    histograms: HashMap<String, (Vec<String>, HistogramVec)>,
+}
 
-struct CounterHandle(metrics::Counter);
+#[derive(Clone)]
+pub struct PrometheusBackend {
+    registry: Registry,
+    vectors: Arc<Mutex<VectorsByKind>>,
+}
+
+struct CounterHandle(prometheus::IntCounter);
 
 impl Counter for CounterHandle {
     fn increment(&self, value: u64) {
-        self.0.increment(value);
+        self.0.inc_by(value);
     }
 }
 
-struct GaugeHandle(metrics::Gauge);
+struct GaugeHandle(prometheus::Gauge);
 
 impl Gauge for GaugeHandle {
     fn increment(&self, value: f64) {
-        self.0.increment(value);
+        self.0.add(value);
     }
 
     fn decrement(&self, value: f64) {
-        self.0.decrement(value);
+        self.0.sub(value);
     }
 
     fn set(&self, value: f64) {
@@ -70,21 +84,11 @@ impl Gauge for GaugeHandle {
     }
 }
 
-struct HistogramHandle(metrics::Histogram);
+struct HistogramHandle(prometheus::Histogram);
 
 impl Histogram for HistogramHandle {
     fn record(&self, value: f64) {
-        self.0.record(value);
-    }
-}
-
-fn unit(unit: MetricUnit) -> Option<metrics::Unit> {
-    match unit {
-        MetricUnit::Count => Some(metrics::Unit::Count),
-        MetricUnit::Seconds => Some(metrics::Unit::Seconds),
-        MetricUnit::Bytes => Some(metrics::Unit::Bytes),
-        #[cfg(not(feature = "force-exhaustive-all"))]
-        _ => panic!("unsupported metric unit in the test backend"),
+        self.0.observe(value);
     }
 }
 
@@ -92,22 +96,40 @@ fn prometheus_name(name: &str) -> String {
     name.replace('.', "_")
 }
 
-fn key(description: &MetricDescription, labels: &[MetricLabel]) -> metrics::Key {
-    let mut labels = labels
+fn initial_label_names(description: &MetricDescription, labels: &[MetricLabel]) -> Vec<String> {
+    let mut names: Vec<String> = labels
         .iter()
-        .map(|label| metrics::Label::new(prometheus_name(label.key()), label.value().to_string()))
-        .collect::<Vec<_>>();
+        .map(|label| prometheus_name(label.key()))
+        .collect();
     if description.name() == "ydb.client.retry.duration"
-        && !labels.iter().any(|label| label.key() == "transaction_name")
+        && !names.iter().any(|name| name == "transaction_name")
     {
-        // Unlike metrics-exporter-prometheus, this test backend requires every
-        // series in a family to have the same label keys. Preserve the canonical
-        // non-transaction series by padding only its test-backend representation.
-        // The unpadded label set is pinned by unit test
-        // `default_recorder_registers_existing_series_with_labels` in src/client_metrics/mod.rs.
-        labels.push(metrics::Label::new("transaction_name", ""));
+        // Prometheus vector families require uniform label keys. Pad only the
+        // test-backend representation; the canonical unpadded label set is
+        // pinned by unit test `default_recorder_registers_existing_series_with_labels`.
+        names.push("transaction_name".to_string());
     }
-    metrics::Key::from_parts(prometheus_name(description.name()), labels)
+    names
+}
+
+/// Align values with the fixed label names of the family vector. Missing label
+/// values default to `""` (e.g. `transaction_name` on the non-transaction retry
+/// series), keeping every series in a family uniform.
+fn label_values(label_names: &[String], labels: &[MetricLabel]) -> Vec<String> {
+    label_names
+        .iter()
+        .map(|name| {
+            labels
+                .iter()
+                .find(|label| prometheus_name(label.key()) == name.as_str())
+                .map(|label| label.value().to_string())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn str_refs(values: &[String]) -> Vec<&str> {
+    values.iter().map(String::as_str).collect()
 }
 
 impl MetricsBackend for PrometheusBackend {
@@ -116,15 +138,34 @@ impl MetricsBackend for PrometheusBackend {
         description: &MetricDescription,
         labels: &[MetricLabel],
     ) -> Arc<dyn Counter> {
-        self.0.describe_counter(
-            metrics::KeyName::from(prometheus_name(description.name())),
-            unit(description.unit()),
-            metrics::SharedString::from(description.description().to_string()),
-        );
-        Arc::new(CounterHandle(self.0.register_counter(
-            &key(description, labels),
-            &metrics::Metadata::new(module_path!(), metrics::Level::INFO, None),
-        )))
+        let name = prometheus_name(description.name());
+        let (label_names, vec) = {
+            let mut vectors = self.vectors.lock().expect("vectors mutex poisoned");
+            match vectors.counters.get(&name) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let label_names = initial_label_names(description, labels);
+                    let label_refs = str_refs(&label_names);
+                    let vec = IntCounterVec::new(
+                        Opts::new(&name, description.description()),
+                        &label_refs,
+                    )
+                    .expect("valid counter options");
+                    self.registry
+                        .register(Box::new(vec.clone()))
+                        .expect("register counter vec");
+                    vectors
+                        .counters
+                        .insert(name, (label_names.clone(), vec.clone()));
+                    (label_names, vec)
+                }
+            }
+        };
+        let values = label_values(&label_names, labels);
+        let counter = vec
+            .get_metric_with_label_values(&str_refs(&values))
+            .expect("counter label values match vec");
+        Arc::new(CounterHandle(counter))
     }
 
     fn register_gauge(
@@ -132,15 +173,32 @@ impl MetricsBackend for PrometheusBackend {
         description: &MetricDescription,
         labels: &[MetricLabel],
     ) -> Arc<dyn Gauge> {
-        self.0.describe_gauge(
-            metrics::KeyName::from(prometheus_name(description.name())),
-            unit(description.unit()),
-            metrics::SharedString::from(description.description().to_string()),
-        );
-        Arc::new(GaugeHandle(self.0.register_gauge(
-            &key(description, labels),
-            &metrics::Metadata::new(module_path!(), metrics::Level::INFO, None),
-        )))
+        let name = prometheus_name(description.name());
+        let (label_names, vec) = {
+            let mut vectors = self.vectors.lock().expect("vectors mutex poisoned");
+            match vectors.gauges.get(&name) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let label_names = initial_label_names(description, labels);
+                    let label_refs = str_refs(&label_names);
+                    let vec =
+                        GaugeVec::new(Opts::new(&name, description.description()), &label_refs)
+                            .expect("valid gauge options");
+                    self.registry
+                        .register(Box::new(vec.clone()))
+                        .expect("register gauge vec");
+                    vectors
+                        .gauges
+                        .insert(name, (label_names.clone(), vec.clone()));
+                    (label_names, vec)
+                }
+            }
+        };
+        let values = label_values(&label_names, labels);
+        let gauge = vec
+            .get_metric_with_label_values(&str_refs(&values))
+            .expect("gauge label values match vec");
+        Arc::new(GaugeHandle(gauge))
     }
 
     fn register_histogram(
@@ -148,35 +206,51 @@ impl MetricsBackend for PrometheusBackend {
         description: &MetricDescription,
         labels: &[MetricLabel],
     ) -> Arc<dyn Histogram> {
-        self.0.describe_histogram(
-            metrics::KeyName::from(prometheus_name(description.name())),
-            unit(description.unit()),
-            metrics::SharedString::from(description.description().to_string()),
-        );
-        Arc::new(HistogramHandle(self.0.register_histogram(
-            &key(description, labels),
-            &metrics::Metadata::new(module_path!(), metrics::Level::INFO, None),
-        )))
+        let name = prometheus_name(description.name());
+        let (label_names, vec) = {
+            let mut vectors = self.vectors.lock().expect("vectors mutex poisoned");
+            match vectors.histograms.get(&name) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let label_names = initial_label_names(description, labels);
+                    let label_refs = str_refs(&label_names);
+                    let vec = HistogramVec::new(
+                        HistogramOpts::new(&name, description.description()),
+                        &label_refs,
+                    )
+                    .expect("valid histogram options");
+                    self.registry
+                        .register(Box::new(vec.clone()))
+                        .expect("register histogram vec");
+                    vectors
+                        .histograms
+                        .insert(name, (label_names.clone(), vec.clone()));
+                    (label_names, vec)
+                }
+            }
+        };
+        let values = label_values(&label_names, labels);
+        let histogram = vec
+            .get_metric_with_label_values(&str_refs(&values))
+            .expect("histogram label values match vec");
+        Arc::new(HistogramHandle(histogram))
     }
 }
 
 /// Adapter for `ClientBuilder::with_metrics_recorder`.
-pub fn backend(recorder: metrics_prometheus::Recorder) -> PrometheusBackend {
-    PrometheusBackend(recorder)
+pub fn backend(recorder: PrometheusBackend) -> PrometheusBackend {
+    recorder
 }
 
 /// Client against `server` with `use_discovery=false` and the given recorder.
-pub async fn make_client(
-    server: &MockServer,
-    recorder: metrics_prometheus::Recorder,
-) -> YdbResult<Client> {
+pub async fn make_client(server: &MockServer, recorder: PrometheusBackend) -> YdbResult<Client> {
     make_client_with_labels(server, recorder, Vec::<(String, String)>::new()).await
 }
 
 /// Client with per-endpoint gRPC metric series enabled explicitly.
 pub async fn make_client_with_endpoint_metrics(
     server: &MockServer,
-    recorder: metrics_prometheus::Recorder,
+    recorder: PrometheusBackend,
 ) -> YdbResult<Client> {
     ClientBuilder::new_from_connection_string(format!(
         "{}{DATABASE}?use_discovery=false",
@@ -191,7 +265,7 @@ pub async fn make_client_with_endpoint_metrics(
 /// Like [`make_client`], plus custom static metric labels.
 pub async fn make_client_with_labels<I, K, V>(
     server: &MockServer,
-    recorder: metrics_prometheus::Recorder,
+    recorder: PrometheusBackend,
     labels: I,
 ) -> YdbResult<Client>
 where
