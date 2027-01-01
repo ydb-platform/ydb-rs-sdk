@@ -125,6 +125,7 @@ pub use client_coordination::session::describe_options::{
 };
 pub use client_coordination::session::lease::Lease;
 pub use client_coordination::session::session_options::{SessionOptions, SessionOptionsBuilder};
+pub use client_coordination::session::watch::{SemaphoreWatch, WatchEvent};
 
 // full enum pub types
 pub use client_topic::client::{

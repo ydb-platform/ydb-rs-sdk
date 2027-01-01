@@ -4,7 +4,8 @@ use tokio::task::JoinHandle;
 use tracing_test::traced_test;
 
 use crate::{
-    AcquireOptionsBuilder, CoordinationSession, SessionOptionsBuilder, YdbResult,
+    AcquireOptionsBuilder, CoordinationClient, CoordinationSession, DescribeOptionsBuilder,
+    SemaphoreWatch, SessionOptionsBuilder, WatchEvent, WatchMode, WatchOptionsBuilder, YdbResult,
     client_coordination::list_types::{
         ConsistencyMode, NodeConfigBuilder, RateLimiterCountersMode,
     },
@@ -390,5 +391,191 @@ async fn dropped_session_releases_what_it_holds_test() -> YdbResult<()> {
         "the dropped session still holds the semaphore: {:?}",
         acquired.err()
     );
+    Ok(())
+}
+
+/// Recreates the coordination node `node_name` and opens `count` sessions on it.
+async fn sessions_on_fresh_node(
+    node_name: &str,
+    count: usize,
+) -> YdbResult<(CoordinationClient, Vec<CoordinationSession>)> {
+    let client = create_client().await?;
+    let node_path = format!("{}/{node_name}", client.database());
+    let mut coordination_client = client.coordination_client();
+
+    let _ = coordination_client.drop_node(node_path.clone()).await;
+    coordination_client
+        .create_node(node_path.clone(), NodeConfigBuilder::default().build()?)
+        .await?;
+
+    let mut sessions = Vec::with_capacity(count);
+    for _ in 0..count {
+        sessions.push(
+            coordination_client
+                .create_session(node_path.clone(), SessionOptionsBuilder::default().build()?)
+                .await?,
+        );
+    }
+    Ok((coordination_client, sessions))
+}
+
+async fn fired(watch: SemaphoreWatch) -> WatchEvent {
+    tokio::time::timeout(Duration::from_secs(10), watch.changed())
+        .await
+        .expect("the watch did not fire")
+}
+
+#[tokio::test]
+#[traced_test]
+#[ignore] // need YDB access
+async fn watch_semaphore_reports_changes_test() -> YdbResult<()> {
+    let (_client, sessions) = sessions_on_fresh_node("test_watch_semaphore_changes", 2).await?;
+    let (watcher, other) = (&sessions[0], &sessions[1]);
+    let semaphore_name = "watched";
+    watcher.create_semaphore(semaphore_name, 1, vec![1]).await?;
+
+    let (description, watch) = watcher
+        .watch_semaphore(
+            semaphore_name,
+            WatchOptionsBuilder::default()
+                .watch_mode(WatchMode::Data)
+                .build()?,
+        )
+        .await?;
+    assert_eq!(description.data, vec![1]);
+    other.update_semaphore(semaphore_name, vec![2]).await?;
+    assert_eq!(
+        fired(watch).await,
+        WatchEvent::Changed {
+            data_changed: true,
+            owners_changed: false
+        }
+    );
+
+    let (description, watch) = watcher
+        .watch_semaphore(
+            semaphore_name,
+            WatchOptionsBuilder::default()
+                .watch_mode(WatchMode::Owners)
+                .build()?,
+        )
+        .await?;
+    assert_eq!(description.data, vec![2]);
+    let lease = other.acquire_semaphore(semaphore_name, 1).await?;
+    assert_eq!(
+        fired(watch).await,
+        WatchEvent::Changed {
+            data_changed: false,
+            owners_changed: true
+        }
+    );
+    lease.release();
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+#[ignore] // need YDB access
+async fn watch_semaphore_ends_lost_test() -> YdbResult<()> {
+    let (_client, mut sessions) = sessions_on_fresh_node("test_watch_semaphore_lost", 1).await?;
+    let semaphore_name = "watched";
+    sessions[0]
+        .create_semaphore(semaphore_name, 1, vec![])
+        .await?;
+    let options = WatchOptionsBuilder::default()
+        .watch_mode(WatchMode::All)
+        .build()?;
+
+    let (_, replaced) = sessions[0]
+        .watch_semaphore(semaphore_name, options.clone())
+        .await?;
+    let (_, outlived) = sessions[0].watch_semaphore(semaphore_name, options).await?;
+    assert_eq!(fired(replaced).await, WatchEvent::Lost);
+
+    drop(sessions.pop());
+    assert_eq!(fired(outlived).await, WatchEvent::Lost);
+    Ok(())
+}
+
+#[tokio::test]
+#[traced_test]
+#[ignore] // need YDB access
+async fn plain_describe_leaves_the_watch_in_place_test() -> YdbResult<()> {
+    let (_client, sessions) = sessions_on_fresh_node("test_watch_semaphore_describe", 2).await?;
+    let (watcher, other) = (&sessions[0], &sessions[1]);
+    let semaphore_name = "watched";
+    watcher.create_semaphore(semaphore_name, 1, vec![1]).await?;
+
+    let (_, watch) = watcher
+        .watch_semaphore(semaphore_name, WatchOptionsBuilder::default().build()?)
+        .await?;
+    watcher.describe_semaphore(semaphore_name).await?;
+    other.update_semaphore(semaphore_name, vec![2]).await?;
+
+    assert_eq!(
+        fired(watch).await,
+        WatchEvent::Changed {
+            data_changed: true,
+            owners_changed: false
+        }
+    );
+    Ok(())
+}
+
+/// Watching again after every change follows the owners to where they settle,
+/// however many changes land between one watch firing and the next being set.
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+#[ignore] // need YDB access
+async fn rewatching_misses_no_change_test() -> YdbResult<()> {
+    const MEMBERS: usize = 4;
+    const ROUNDS: usize = 10;
+
+    let (_client, mut sessions) =
+        sessions_on_fresh_node("test_watch_semaphore_rewatch", MEMBERS + 1).await?;
+    let semaphore_name = "watched";
+    let watcher = sessions.remove(0);
+    watcher
+        .create_semaphore(semaphore_name, MEMBERS as u64, vec![])
+        .await?;
+
+    let (owners_tx, mut owners_rx) = tokio::sync::watch::channel(0);
+    let following = tokio::spawn(async move {
+        loop {
+            let options = WatchOptionsBuilder::default()
+                .watch_mode(WatchMode::Owners)
+                .describe_options(
+                    DescribeOptionsBuilder::default()
+                        .with_owners(true)
+                        .build()?,
+                )
+                .build()?;
+            let (description, watch) = watcher.watch_semaphore(semaphore_name, options).await?;
+            owners_tx.send_replace(description.owners.len());
+            if watch.changed().await == WatchEvent::Lost {
+                return YdbResult::Ok(());
+            }
+        }
+    });
+
+    for round in 0..ROUNDS {
+        let leases = futures_util::future::try_join_all(
+            sessions
+                .iter()
+                .map(|session| session.acquire_semaphore(semaphore_name, 1)),
+        )
+        .await?;
+        for (settled, leaving) in [(MEMBERS, None), (0, Some(leases))] {
+            drop(leaving);
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                owners_rx.wait_for(|owners| *owners == settled),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: {settled} owners were never seen"))
+            .expect("the watching task stopped");
+        }
+    }
+    following.abort();
     Ok(())
 }

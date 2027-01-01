@@ -15,7 +15,7 @@ use ydb_grpc::ydb_proto::coordination::{
 
 use crate::{
     AcquireOptions, AcquireOptionsBuilder, DescribeOptions, DescribeOptionsBuilder, SessionOptions,
-    YdbError, YdbResult,
+    WatchOptions, YdbError, YdbResult,
     grpc_connection_manager::GrpcConnectionManager,
     grpc_wrapper::{
         self,
@@ -37,6 +37,7 @@ use crate::{
 use super::{
     controller::RequestController,
     lease::{Lease, PendingAcquire},
+    watch::{SemaphoreWatch, WatchRegistry},
 };
 
 #[derive(Clone)]
@@ -47,6 +48,7 @@ struct MethodControllers {
     update_semaphore: Arc<RequestController<RawUpdateSemaphoreResult>>,
     delete_semaphore: Arc<RequestController<RawDeleteSemaphoreResult>>,
     release_semaphore: Arc<RequestController<RawReleaseSemaphoreResult>>,
+    semaphore_watches: Arc<WatchRegistry>,
 }
 
 #[allow(dead_code)]
@@ -113,6 +115,7 @@ impl CoordinationSession {
             describe_semaphore: Arc::new(RequestController::new(stream.clone_sender())),
             acquire_semaphore: Arc::new(RequestController::new(stream.clone_sender())),
             release_semaphore: Arc::new(RequestController::new(stream.clone_sender())),
+            semaphore_watches: Arc::new(WatchRegistry::default()),
         };
 
         let raw_sender = stream.clone_sender();
@@ -211,6 +214,9 @@ impl CoordinationSession {
         Ok(())
     }
 
+    /// Describes a semaphore, including its owners and waiters.
+    ///
+    /// A watch this session holds on the semaphore stays in place.
     pub async fn describe_semaphore<S: ToString>(
         &self,
         name: S,
@@ -224,6 +230,9 @@ impl CoordinationSession {
         self.describe_semaphore_with_params(name, options).await
     }
 
+    /// Describes a semaphore, with what `options` selects.
+    ///
+    /// A watch this session holds on the semaphore stays in place.
     pub async fn describe_semaphore_with_params<S: ToString>(
         &self,
         name: S,
@@ -242,6 +251,71 @@ impl CoordinationSession {
 
         let result = self.recv_while_alive(&mut rx).await?;
         Ok(result.semaphore_description)
+    }
+
+    /// Describes a semaphore and sets a one-shot watch on it.
+    ///
+    /// Returns the semaphore's state and a [`SemaphoreWatch`] that fires once:
+    /// with [`WatchEvent::Changed`](crate::WatchEvent::Changed) when a part of
+    /// the semaphore the watch mode selects changes after this description, or
+    /// with [`WatchEvent::Lost`](crate::WatchEvent::Lost) when the watch ends
+    /// without reporting a change. Either way, call this method again to read
+    /// the new state and keep watching.
+    ///
+    /// The server keeps one watch per semaphore in a session. A later watch on the
+    /// same semaphore in this session replaces it, and this watch then ends with
+    /// `Lost`. So watch a semaphore from one place per session. A plain
+    /// [`describe_semaphore`](Self::describe_semaphore) leaves the watch in place.
+    ///
+    /// The description and the watch are one request, so a change after the
+    /// description always fires the watch. A session whose connection goes silent
+    /// without closing ends, and its watches with it, only once the client's
+    /// keepalive gives up on the connection.
+    ///
+    /// Fails if the semaphore does not exist, as an ephemeral one that nobody
+    /// holds does not.
+    ///
+    /// If the server does not add the watch, the returned one ends with `Lost`
+    /// at once.
+    pub async fn watch_semaphore<S: ToString>(
+        &self,
+        name: S,
+        options: WatchOptions,
+    ) -> YdbResult<(SemaphoreDescription, SemaphoreWatch)> {
+        let watches = &self.method_controllers.semaphore_watches;
+        let mut pending = None;
+        let mut rx = self
+            .method_controllers
+            .describe_semaphore
+            .send_with(
+                RawDescribeSemaphoreRequest::new(
+                    name.to_string(),
+                    options.describe_options.with_owners,
+                    options.describe_options.with_waiters,
+                    Some(options.watch_mode),
+                ),
+                // A change can follow the describe result at once, so the watch
+                // is registered before the request leaves.
+                |req_id| pending = Some(watches.register(req_id)),
+            )
+            .await?;
+        let Some(pending) = pending else {
+            return Err(YdbError::Custom(
+                "semaphore watch was not registered before its describe was sent".to_string(),
+            ));
+        };
+
+        let result = self.recv_while_alive(&mut rx).await?;
+        let watch = if result.watch_added {
+            SemaphoreWatch::armed(
+                pending,
+                options.watch_mode,
+                self.cancellation_token.child_token(),
+            )
+        } else {
+            SemaphoreWatch::not_added()
+        };
+        Ok((result.semaphore_description, watch))
     }
 
     pub async fn update_semaphore<S: ToString>(&self, name: S, data: Vec<u8>) -> YdbResult<()> {
@@ -368,6 +442,9 @@ impl CoordinationSession {
                         .get_response(semaphore_description)
                         .await?;
                 }
+                RawSessionResponse::DescribeSemaphoreChanged(changed) => {
+                    method_controllers.semaphore_watches.notify(changed);
+                }
                 RawSessionResponse::DeleteSemaphoreResult(semaphore_deleted) => {
                     method_controllers
                         .delete_semaphore
@@ -389,8 +466,6 @@ impl CoordinationSession {
                         .get_response(semaphore_released)
                         .await?;
                 }
-
-                _ => return Err(YdbError::custom("unimplemented")),
             },
             Err(some_err) => {
                 return Err(YdbError::from(some_err));

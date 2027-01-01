@@ -31,7 +31,21 @@ impl<Response: IdentifiedMessage> RequestController<Response> {
 
     pub async fn send<Request: IdentifiedMessage + Into<session_request::Request>>(
         &self,
+        req: Request,
+    ) -> YdbResult<tokio::sync::mpsc::UnboundedReceiver<Response>> {
+        self.send_with(req, |_| {}).await
+    }
+
+    /// Like [`send`](Self::send), and calls `before_send` with the request id
+    /// once the reply channel is registered and before the request leaves.
+    ///
+    /// Lets a caller register anything else the server will address by the same
+    /// id, such as a semaphore watch, with no window in which it could arrive
+    /// unrouted.
+    pub async fn send_with<Request: IdentifiedMessage + Into<session_request::Request>>(
+        &self,
         mut req: Request,
+        before_send: impl FnOnce(u64),
     ) -> YdbResult<tokio::sync::mpsc::UnboundedReceiver<Response>> {
         let curr_id = self.last_req_id.fetch_add(1, atomic::Ordering::AcqRel);
 
@@ -45,6 +59,7 @@ impl<Response: IdentifiedMessage> RequestController<Response> {
         // Registered before sending: the reply is dispatched by the session's
         // receiver task, which can handle it before this call resumes.
         self.active_requests.lock().await.insert(curr_id, tx);
+        before_send(curr_id);
 
         if self
             .messages_sender
@@ -169,6 +184,31 @@ mod tests {
         assert!(messages_rx.try_recv().is_ok());
         assert!(controller.active_requests.lock().await.is_empty());
         assert!(controller.get_response(released(0)).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_with_calls_hook_after_registering_and_before_sending() {
+        let (messages_tx, mut messages_rx) = mpsc::unbounded_channel();
+        let controller = RequestController::<RawReleaseSemaphoreResult>::new(messages_tx);
+
+        let mut seen = None;
+        let _rx = controller
+            .send_with(
+                RawReleaseSemaphoreRequest::new("semaphore".to_string()),
+                |req_id| {
+                    let registered = controller
+                        .active_requests
+                        .try_lock()
+                        .is_ok_and(|requests| requests.contains_key(&req_id));
+                    let sent = messages_rx.try_recv().is_ok();
+                    seen = Some((req_id, registered, sent));
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(seen, Some((0, true, false)));
+        assert!(messages_rx.try_recv().is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]
