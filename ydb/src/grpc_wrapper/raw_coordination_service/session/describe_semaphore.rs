@@ -102,12 +102,7 @@ impl IdentifiedMessage for RawDescribeSemaphoreRequest {
 
 impl From<RawDescribeSemaphoreRequest> for session_request::Request {
     fn from(value: RawDescribeSemaphoreRequest) -> Self {
-        let (watch_data, watch_owners) = match value.watch_mode {
-            Some(crate::WatchMode::All) => (true, true),
-            Some(crate::WatchMode::Data) => (true, false),
-            Some(crate::WatchMode::Owners) => (false, true),
-            None => (false, false),
-        };
+        let (watch_data, watch_owners) = value.watch_mode.map_or((false, false), WatchMode::flags);
         session_request::Request::DescribeSemaphore(session_request::DescribeSemaphore {
             req_id: value.req_id,
             name: value.name,

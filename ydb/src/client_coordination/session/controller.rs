@@ -31,7 +31,21 @@ impl<Response: IdentifiedMessage> RequestController<Response> {
 
     pub async fn send<Request: IdentifiedMessage + Into<session_request::Request>>(
         &self,
+        req: Request,
+    ) -> YdbResult<tokio::sync::mpsc::UnboundedReceiver<Response>> {
+        self.send_with(req, |_| {}).await
+    }
+
+    /// Like [`send`](Self::send), and calls `before_send` with the request id
+    /// before the request leaves.
+    ///
+    /// Lets a caller register anything else the server will address by the same
+    /// id, such as a semaphore watch, with no window in which it could arrive
+    /// unrouted.
+    pub async fn send_with<Request: IdentifiedMessage + Into<session_request::Request>>(
+        &self,
         mut req: Request,
+        before_send: impl FnOnce(u64),
     ) -> YdbResult<tokio::sync::mpsc::UnboundedReceiver<Response>> {
         let curr_id = self.last_req_id.fetch_add(1, atomic::Ordering::AcqRel);
 
@@ -41,6 +55,7 @@ impl<Response: IdentifiedMessage> RequestController<Response> {
         ) = tokio::sync::mpsc::unbounded_channel();
 
         req.set_id(curr_id);
+        before_send(curr_id);
         self.messages_sender
             .send(SessionRequest {
                 request: Some(req.into()),
@@ -68,5 +83,31 @@ impl<Response: IdentifiedMessage> RequestController<Response> {
             }
         };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpc_wrapper::raw_coordination_service::session::release_semaphore::{
+        RawReleaseSemaphoreRequest, RawReleaseSemaphoreResult,
+    };
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_with_calls_hook_before_sending() {
+        let (messages_tx, mut messages_rx) = mpsc::unbounded_channel();
+        let controller = RequestController::<RawReleaseSemaphoreResult>::new(messages_tx);
+
+        let mut seen = None;
+        let _rx = controller
+            .send_with(
+                RawReleaseSemaphoreRequest::new("semaphore".to_string()),
+                |req_id| seen = Some((req_id, messages_rx.try_recv().is_ok())),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(seen, Some((0, false)));
+        assert!(messages_rx.try_recv().is_ok());
     }
 }
