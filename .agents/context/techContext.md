@@ -54,6 +54,7 @@ Do not run `cargo update` or bump dependency versions unless the task requires i
 
 ## Features
 
+- `metrics` on `ydb` crate — enabled by default; binds SDK metrics to the ambient `metrics` recorder unless an explicit backend is supplied. Use `--no-default-features` for the dependency-free no-op configuration.
 - `force-exhaustive-all` on `ydb` crate — removes `#[non_exhaustive]` for compile-time enum coverage in downstream crates.
 
 ## Publishing

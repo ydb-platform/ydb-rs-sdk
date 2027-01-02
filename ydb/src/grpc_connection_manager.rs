@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
+use crate::client_metrics::MetricsRecorder;
 use crate::connection_pool::{Connection, ConnectionPool, RacyRoundRobin, Simple};
 use crate::grpc_wrapper::grpc_limits::WithGrpcMaxMessageSize;
+use crate::grpc_wrapper::grpc_stream_wrapper::GrpcStreamMetrics;
 use crate::grpc_wrapper::raw_services::{GrpcServiceForDiscovery, Service};
 use crate::grpc_wrapper::runtime_interceptors::{InterceptedChannel, MultiInterceptor};
 use crate::load_balancer::{LoadBalancer, SharedLoadBalancer};
@@ -34,8 +36,9 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
         database: String,
         interceptor: MultiInterceptor,
         opts: GrpcOptions,
+        metrics: Arc<dyn MetricsRecorder>,
     ) -> Self {
-        let cp = ConnectionPool::new(opts.clone());
+        let cp = ConnectionPool::new(opts.clone(), metrics);
 
         Self {
             balancer,
@@ -44,6 +47,10 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
             database,
             opts,
         }
+    }
+
+    pub(crate) fn weak_pool(&self) -> std::sync::Weak<ConnectionPool<ConnectionT>> {
+        Arc::downgrade(&self.connections_pool)
     }
 
     #[instrument(name = "ydb.ConnectionManager.GetAuthService", skip_all, fields(db.system.name = "ydb", ydb.service.name = ?T::get_grpc_discovery_service()))]
@@ -70,10 +77,17 @@ impl<BalancerT, ConnectionT: Connection> GrpcConnectionManagerGeneric<BalancerT,
         new: F,
         uri: &Uri,
     ) -> YdbResult<T> {
-        let channel = Box::pin(self.connections_pool.connection(uri)).await?;
+        let connection = Box::pin(self.connections_pool.connection_with_metrics(uri)).await?;
 
-        let intercepted_channel = InterceptedChannel::new(channel, self.interceptor.clone());
-        Ok(new(intercepted_channel).with_grpc_max_message_size(self.opts.max_message_size))
+        let intercepted_channel = InterceptedChannel::new(
+            connection.channel,
+            self.interceptor.clone(),
+            Arc::clone(&connection.endpoint_context),
+        );
+        let client = new(intercepted_channel)
+            .with_grpc_max_message_size(self.opts.max_message_size)
+            .with_stream_metrics(GrpcStreamMetrics::new(connection.endpoint_context));
+        Ok(client)
     }
 
     #[instrument(name = "ydb.ConnectionManager.GetEndpoint", skip_all, fields(ydb.service.name = ?service))]

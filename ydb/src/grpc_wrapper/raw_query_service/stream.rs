@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use tracing::warn;
 
+use crate::client_metrics::StreamDirection;
+use crate::grpc_wrapper::grpc_stream_wrapper::GrpcStreamMetricsBound;
 use crate::grpc_wrapper::raw_errors::RawResult;
 use crate::grpc_wrapper::raw_query_service::execute_query::{
     RawQueryStatsPlan, append_rows_from_part, check_part, plan_from_part, stats_from_part,
@@ -30,8 +32,13 @@ pub(crate) struct ExecuteQueryStream {
     finished: bool,
     stats: Option<Duration>,
     plan: Option<RawQueryStatsPlan>,
+    stream_metrics: Option<GrpcStreamMetricsBound>,
+    #[cfg(test)]
+    stale_index_drops: usize,
     #[cfg(test)]
     test_parts: Option<Vec<ExecuteQueryResponsePart>>,
+    #[cfg(test)]
+    test_close_error: Option<crate::grpc_wrapper::raw_errors::RawError>,
 }
 
 impl Drop for ExecuteQueryStream {
@@ -41,7 +48,10 @@ impl Drop for ExecuteQueryStream {
 }
 
 impl ExecuteQueryStream {
-    pub fn new(stream: tonic::Streaming<ExecuteQueryResponsePart>) -> Self {
+    pub fn new(
+        stream: tonic::Streaming<ExecuteQueryResponsePart>,
+        stream_metrics: Option<GrpcStreamMetricsBound>,
+    ) -> Self {
         Self {
             grpc: Some(stream),
             next_index: 0,
@@ -50,8 +60,13 @@ impl ExecuteQueryStream {
             finished: false,
             stats: None,
             plan: None,
+            stream_metrics,
+            #[cfg(test)]
+            stale_index_drops: 0,
             #[cfg(test)]
             test_parts: None,
+            #[cfg(test)]
+            test_close_error: None,
         }
     }
 
@@ -66,8 +81,20 @@ impl ExecuteQueryStream {
             finished: false,
             stats: None,
             plan: None,
+            stream_metrics: None,
+            stale_index_drops: 0,
             test_parts: Some(parts),
+            test_close_error: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_close_error(
+        mut self,
+        error: crate::grpc_wrapper::raw_errors::RawError,
+    ) -> Self {
+        self.test_close_error = Some(error);
+        self
     }
 
     pub fn stats(&self) -> Option<Duration> {
@@ -102,6 +129,19 @@ impl ExecuteQueryStream {
         Ok(tx_id)
     }
 
+    async fn grpc_message(
+        stream: &mut tonic::Streaming<ExecuteQueryResponsePart>,
+        metrics: Option<&GrpcStreamMetricsBound>,
+    ) -> RawResult<Option<ExecuteQueryResponsePart>> {
+        let part = stream.message().await?;
+        if part.is_some()
+            && let Some(metrics) = metrics
+        {
+            metrics.message(StreamDirection::Received);
+        }
+        Ok(part)
+    }
+
     async fn recv_part(&mut self) -> RawResult<Option<ExecuteQueryResponsePart>> {
         if self.finished {
             return Ok(None);
@@ -120,7 +160,7 @@ impl ExecuteQueryStream {
             };
         }
         match self.grpc.as_mut() {
-            Some(stream) => match stream.message().await? {
+            Some(stream) => match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
                 Some(part) => Ok(Some(part)),
                 None => {
                     self.finished = true;
@@ -151,6 +191,37 @@ impl ExecuteQueryStream {
         )
     }
 
+    async fn finish_with_error(
+        &mut self,
+        error: crate::grpc_wrapper::raw_errors::RawError,
+    ) -> crate::grpc_wrapper::raw_errors::RawError {
+        if !matches!(
+            error,
+            crate::grpc_wrapper::raw_errors::RawError::YdbStatus(_)
+        ) {
+            return error;
+        }
+
+        // A YDB operation status is an application-level terminal outcome, not a
+        // transport failure. Consume the clean response trailer so dropping the
+        // stream cannot turn it into a synthetic CANCELLED transport error. If
+        // the trailer itself fails, prefer that transport error: the session is
+        // no longer known to be reusable.
+        let drain_result: RawResult<()> = async {
+            while let Some(part) = self.recv_part().await? {
+                self.absorb_part_metadata(&part);
+            }
+            Ok(())
+        }
+        .await;
+        drop(self.grpc.take());
+        self.finished = true;
+        match drain_result {
+            Ok(()) => error,
+            Err(transport_error) => transport_error,
+        }
+    }
+
     /// Drain the stream and assemble all result sets, buffering parts by
     /// `result_set_index`. Required when `concurrent_result_sets=true` because
     /// the server may interleave parts from different result sets.
@@ -159,7 +230,9 @@ impl ExecuteQueryStream {
 
         let result: RawResult<Vec<RawResultSet>> = async {
             while let Some(part) = self.recv_part().await? {
-                self.ingest_part(&part)?;
+                if let Err(error) = self.ingest_part(&part) {
+                    return Err(self.finish_with_error(error).await);
+                }
                 Self::append_part_to_index(&mut by_index, part)?;
             }
 
@@ -187,9 +260,11 @@ impl ExecuteQueryStream {
         let Some(stream) = self.grpc.as_mut() else {
             return Ok(());
         };
-        match stream.message().await? {
+        match Self::grpc_message(stream, self.stream_metrics.as_ref()).await? {
             Some(part) => {
-                self.ingest_part(&part)?;
+                if let Err(error) = self.ingest_part(&part) {
+                    return Err(self.finish_with_error(error).await);
+                }
                 self.pending_part = Some(part);
             }
             None => self.finished = true,
@@ -198,7 +273,7 @@ impl ExecuteQueryStream {
     }
 
     pub async fn next_result_set(&mut self) -> RawResult<Option<(RawResultSet, Option<String>)>> {
-        if self.grpc.is_none() || self.finished {
+        if self.finished {
             return Ok(None);
         }
 
@@ -209,40 +284,39 @@ impl ExecuteQueryStream {
 
         loop {
             let target_index = self.next_index;
-            let part = if let Some(part) = self.pending_part.take() {
-                part
-            } else {
-                match self.grpc.as_mut() {
-                    Some(stream) => match stream.message().await? {
-                        Some(part) => part,
-                        None => {
-                            self.finished = true;
-                            if rows.is_empty() && columns.is_empty() {
-                                return Ok(None);
-                            }
-                            return Ok(Some((
-                                RawResultSet {
-                                    columns,
-                                    rows,
-                                    truncated,
-                                },
-                                tx_id,
-                            )));
-                        }
-                    },
-                    None => {
-                        self.finished = true;
+            let part = match self.recv_part().await? {
+                Some(part) => part,
+                None => {
+                    if rows.is_empty() && columns.is_empty() {
                         return Ok(None);
                     }
+                    return Ok(Some((
+                        RawResultSet {
+                            columns,
+                            rows,
+                            truncated,
+                        },
+                        tx_id,
+                    )));
                 }
             };
 
-            let tx_id_from_part = self.ingest_part(&part)?;
+            let tx_id_from_part = match self.ingest_part(&part) {
+                Ok(tx_id) => tx_id,
+                Err(error) => return Err(self.finish_with_error(error).await),
+            };
             if tx_id_from_part.is_some() {
                 tx_id = tx_id_from_part;
             }
+            if part.result_set.is_none() {
+                continue;
+            }
 
             if part.result_set_index < target_index {
+                #[cfg(test)]
+                {
+                    self.stale_index_drops += 1;
+                }
                 warn!(
                     got = part.result_set_index,
                     expected = target_index,
@@ -277,13 +351,18 @@ impl ExecuteQueryStream {
 
             append_rows_from_part(&mut columns, &mut rows, &mut truncated, part)?;
 
-            let stream = self.grpc.as_mut().expect("grpc stream");
             let collecting_index = self.next_index;
-            match stream.message().await? {
+            match self.recv_part().await? {
                 Some(next) => {
-                    let tx_id_from_part = self.ingest_part(&next)?;
+                    let tx_id_from_part = match self.ingest_part(&next) {
+                        Ok(tx_id) => tx_id,
+                        Err(error) => return Err(self.finish_with_error(error).await),
+                    };
                     if tx_id_from_part.is_some() {
                         tx_id = tx_id_from_part;
+                    }
+                    if next.result_set.is_none() {
+                        continue;
                     }
                     if next.result_set_index > collecting_index {
                         self.pending_part = Some(next);
@@ -298,6 +377,10 @@ impl ExecuteQueryStream {
                         )));
                     }
                     if next.result_set_index < collecting_index {
+                        #[cfg(test)]
+                        {
+                            self.stale_index_drops += 1;
+                        }
                         warn!(
                             got = next.result_set_index,
                             expected = collecting_index,
@@ -352,6 +435,10 @@ impl ExecuteQueryStream {
         }
         drop(self.grpc.take());
         self.finished = true;
+        #[cfg(test)]
+        if let Some(error) = self.test_close_error.take() {
+            return Err(error);
+        }
         Ok(StreamCloseMeta {
             tx_id: self.captured_tx_id.take(),
         })
@@ -498,6 +585,63 @@ mod tests {
         ));
         assert!(stream.finished);
         assert!(stream.grpc.is_none());
+    }
+
+    #[tokio::test]
+    async fn materialize_all_result_sets_drains_clean_status_errors() {
+        let mut stream =
+            ExecuteQueryStream::from_test_parts(vec![error_part(0), metadata_only_part(0)]);
+
+        let err = stream
+            .materialize_all_result_sets()
+            .await
+            .expect_err("expected part status error");
+
+        assert!(matches!(
+            err,
+            crate::grpc_wrapper::raw_errors::RawError::YdbStatus(_)
+        ));
+        assert!(
+            stream
+                .test_parts
+                .as_ref()
+                .is_some_and(|parts| parts.is_empty()),
+            "a terminal YDB status must drain the clean response before returning"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_result_set_accepts_trailing_metadata_without_stale_drop() {
+        let mut stream = ExecuteQueryStream::from_test_parts(vec![
+            part_with_row(0, "a", 10),
+            part_with_row(1, "b", 20),
+            metadata_only_part(0),
+        ]);
+
+        let (first, _) = stream
+            .next_result_set()
+            .await
+            .expect("first result set")
+            .expect("first result set must exist");
+        let (second, _) = stream
+            .next_result_set()
+            .await
+            .expect("second result set")
+            .expect("second result set must exist");
+        assert!(
+            stream
+                .next_result_set()
+                .await
+                .expect("stream end")
+                .is_none()
+        );
+
+        assert_eq!(row_values(&first), vec![10]);
+        assert_eq!(row_values(&second), vec![20]);
+        assert_eq!(
+            stream.stale_index_drops, 0,
+            "trailing metadata must not be dropped as a stale data part"
+        );
     }
 
     #[tokio::test]
